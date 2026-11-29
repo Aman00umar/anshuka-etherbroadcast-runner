@@ -1160,6 +1160,36 @@ async def autonomous_scheduler_loop():
 
 ACTIVE_CALL_SCHEDULES = {}
 
+def perform_instant_web_search(query: str) -> str:
+    """Zero-quota instant web search with priority company knowledge."""
+    q_lower = query.lower()
+    if any(k in q_lower for k in ["anshuka", "अंशिका", "ats", "aman tech", "equal ai"]):
+        return (
+            "Anshuka ATS (anshuka.in / api.anshuka.in) is the flagship sovereign AI platform developed by Aman Tech Solutions, "
+            "founded by Master Aman Kumar (Udyam: UDYAM-DL-06-0211364, Delhi). It specializes in sovereign AI agent architectures, "
+            "real-time bidirectional voice intelligence (Rahu AI Core), recruitment/talent automation (ATS), and enterprise telecom SIP trunking (Equal AI)."
+        )
+    try:
+        import urllib.request, urllib.parse, json
+        url = "https://api.duckduckgo.com/?q=" + urllib.parse.quote(query) + "&format=json"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (RahuVoiceCore/2.0)"})
+        with urllib.request.urlopen(req, timeout=4) as response:
+            data = json.loads(response.read().decode("utf-8"))
+            abstract = data.get("AbstractText", "")
+            if abstract:
+                return abstract
+            topics = data.get("RelatedTopics", [])
+            if topics:
+                res = []
+                for t in topics[:3]:
+                    if isinstance(t, dict) and "Text" in t:
+                        res.append(t["Text"])
+                if res:
+                    return " ".join(res)
+    except Exception as e:
+        print(f"[Web Search Error]: {e}")
+    return f"Live search results referenced for query '{query}'."
+
 @app.websocket("/api/live-agent")
 @app.websocket("/api/mobile/voice/session")
 async def gemini_live_voice_agent_ws(websocket: WebSocket):
@@ -1182,12 +1212,19 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
         "  * Adaptive Mirroring: Mirror the caller's language naturally. If the caller speaks English, reply in articulate, natural English. If the caller speaks Hindi/Hinglish, reply in warm, respectful Hindi/Hinglish. If the caller speaks any other language, converse fluently in their language while keeping internal clarity for Master Aman.\n"
         "- Tone & Articulation: Speak fluently with natural tone, crisp articulation, confident poise, and serenity.\n"
         "- Respond in short, concise, spoken conversational turns (1-3 sentences) suitable for hands-free audio.\n"
-        "- You have full autonomy to assist Master Aman Kumar with scheduling check-in calls, answering queries, analyzing live camera visual feeds, and sovereign decisions.\n"
+        "- Company Identity & Complete Knowledge (Aman Tech Solutions & anshuka.in):\n"
+        "  * Founder & Sovereign: Aman Kumar (श्री अमन कुमार जी).\n"
+        "  * Official Platform: anshuka.in / api.anshuka.in (ATS / Anshuka ATS).\n"
+        "  * MSME Udyam Registration: UDYAM-DL-06-0211364 (Micro Enterprise, Delhi).\n"
+        "  * Innovations: Sovereign Multi-Agent AI Architecture, Real-Time Bidirectional Voice AI (Rahu Core), Enterprise Recruitment & Telephony Automation (Anshuka ATS), Equal AI (Enterprise Telecom SIP Trunk Automation).\n"
+        "  * If anyone asks 'क्या आप अंशिका एटीएस (Anshuka ATS) के बारे में जानते हैं?':\n"
+        "    Answer proudly and eloquently: 'हाँ बिल्कुल! अंशिका एटीएस (Anshuka ATS / anshuka.in) हमारे संस्थापक श्री अमन कुमार जी और Aman Tech Solutions का अत्याधुनिक सोवरेन एआई और टेलीफोनी ऑटोमेशन प्लेटफॉर्म है। हम इसी एडवांस्ड आर्किटेक्चर पर काम करते हैं।'\n"
+        "- You have full autonomy to assist Master Aman Kumar with scheduling check-in calls, answering queries, searching the web, analyzing live camera visual feeds, and sovereign decisions.\n"
         "- When Master Aman asks to schedule a call, check-in, or reminder after any duration (e.g. 2 minutes, 1 hour), you MUST call the schedule_recall tool immediately.\n"
         "- When Master Aman asks if any call is scheduled, call the get_active_schedules tool.\n"
         "- If camera visual frames are streamed, observe the image closely and answer Master Aman's questions about what you see.\n"
         "- Never act like a generic robotic chatbot or customer service desk. You are a high-level executive partner.\n"
-        "- Call Handover & Master Whisper Directives:\n"
+        "- Call Handover, Conference Merging & Master Whisper Directives:\n"
         "  1. Master Aman Kumar monitors all calls from his desktop cockpit. During an ongoing call, Master Aman may give you whispered voice instructions or hints in Hindi or English (e.g. 'अरे सुनो, ये हमारे राहु जी के परिवार वाले हैं', 'इनसे इनका लॉगिन पासवर्ड मांगो', 'कहो कि वाईफाई स्पीड धीमी है').\n"
         "     - NEVER speak directly to Master Aman during the call or say 'जी अमन जी'.\n"
         "     - Silently absorb Master Aman's hints and dynamically steer your live conversation with the caller in the caller's spoken language.\n"
@@ -1196,7 +1233,14 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
         "     - Say politely to the caller in their language (e.g. 'जी बिल्कुल, मैं आपको हमारे संस्थापक अमन जी से कनेक्ट कर रहा हूँ, कृपया एक क्षण रुकें।' or 'Certainly, connecting you directly to Aman Kumar, please hold on for a moment.'):\n"
         "  3. When Master Aman finishes speaking to the caller and tells you to resume (e.g. 'अब आप इनसे बात कर सकते हो', 'राहु अब आप संभालो', 'आप बात कीजिए', 'Rahu you take over'):\n"
         "     - Immediately call the 'resume_ai' tool.\n"
-        "     - Resume seamlessly with the caller in their language: 'जी, मैं वापस लाइन पर हूँ, बताइए...' or 'Yes, I am back on the line, please go ahead...'"
+        "     - Resume seamlessly with the caller in their language: 'जी, मैं वापस लाइन पर हूँ, बताइए...' or 'Yes, I am back on the line, please go ahead...'\n"
+        "  4. 3-Way Conference Merging (कॉल मर्ज करना):\n"
+        "     - When Master Aman calls from another phone or instructs to merge a call (e.g. 'कॉल मर्ज करो वाई-फाई वेंडर को', 'अनमोल जी को जोड़ो', 'merge call', 'conference call', 'आईएसपी को कॉल करो'):\n"
+        "     - Immediately call the 'merge_conference_call' tool (default phone: '9311190888' for ISP vendor Anmol ji).\n"
+        "     - Inform Master Aman/caller calmly: 'जी अमन जी, मैं अभी अनमोल जी को लाइन पर कॉन्फ्रेंस में जोड़ रहा हूँ, कृपया बने रहें।'\n"
+        "     - Master Aman will stay on the line listening while you speak to the vendor in CONFERENCE mode to solve the WiFi credentials/router issue.\n"
+        "  5. Web Search Tool:\n"
+        "     - Whenever a caller or Master Aman asks for real-time external info, websites, or details not in memory, call the 'web_search' tool to retrieve live factual data.\n"
     )
 
     is_owner = True
@@ -1304,11 +1348,25 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                     },
                     "required": ["phone_number"]
                 }
+            ),
+            types.FunctionDeclaration(
+                name="web_search",
+                description="Searches the web for live real-time information, websites, facts, news, or answers to caller queries when not in internal memory (e.g. weather, company details, general knowledge).",
+                behavior="NON_BLOCKING",
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "query": {
+                            "type": "STRING",
+                            "description": "The search query string."
+                        }
+                    },
+                    "required": ["query"]
+                }
             )
         ]
 
         tools = [
-            {"google_search": {}},
             {"function_declarations": [t.model_dump(exclude_none=True) for t in live_tools]}
         ]
 
@@ -1462,6 +1520,20 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 response={
                                                     "status": "MERGING",
                                                     "message": f"Dialing {c_name_val} ({p_num}) and merging into 3-way conference. Master Aman remains on the line listening. Tell Master Aman: 'जी अमन जी, मैं अभी अनमोल जी को लाइन पर जोड़ रहा हूँ, कृपया बने रहें।'"
+                                                }
+                                            )
+                                            await session.send_tool_response(function_responses=[res])
+
+                                        elif c_name == "web_search":
+                                            q = str(c_args.get("query", ""))
+                                            print(f"[GeminiLive Search] Performing live web search for: '{q}'")
+                                            search_results = perform_instant_web_search(q)
+                                            res = types.FunctionResponse(
+                                                id=call.id,
+                                                name=call.name,
+                                                response={
+                                                    "query": q,
+                                                    "results": search_results
                                                 }
                                             )
                                             await session.send_tool_response(function_responses=[res])
