@@ -1199,6 +1199,8 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
         "     - Resume seamlessly with the caller in their language: 'जी, मैं वापस लाइन पर हूँ, बताइए...' or 'Yes, I am back on the line, please go ahead...'"
     )
 
+    is_owner = True
+    persona_mode = "owner"
     try:
         # Wait for optional initial configuration frame with 3s timeout
         try:
@@ -1206,6 +1208,8 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
             init_json = json.loads(init_data)
             if init_json.get("type") == "init":
                 voice_name = init_json.get("voiceName") or voice_name
+                is_owner = bool(init_json.get("isOwner", True))
+                persona_mode = str(init_json.get("personaMode", "owner"))
                 custom_prompt = init_json.get("botConfig", {}).get("customPrompt")
                 if custom_prompt:
                     system_instruction = custom_prompt + "\n\n" + system_instruction
@@ -1304,16 +1308,17 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
             print(f"[GeminiLive Cloud Runner] Live session established with voice {voice_name}")
             await websocket.send_text(json.dumps({"type": "session_established", "voiceName": voice_name}))
 
-            # Send immediate spoken greeting prompt so Gemini Live speaks aloud on connection
-            greeting_prompt = (
-                "[SYSTEM DIRECTIVE: SPOKEN OWNER BRIEFING] Master Aman Kumar has connected from his mobile device. "
-                "Speak immediately aloud in Hindi with commanding warmth and crisp audio (1-2 short sentences): "
-                "'नमस्ते अमन जी! राहु ऑटोनॉमस वॉयस कोर रेंडर क्लाउड पर 24/7 सक्रिय है। आज के लिए क्या निर्देश हैं?'"
-            )
-            await session.send_client_content(
-                turns=[types.Content(role="user", parts=[types.Part(text=greeting_prompt)])],
-                turn_complete=True
-            )
+            # Only speak owner greeting if this is Master Aman's personal app, NOT a telephony in-call line
+            if is_owner and persona_mode != "in_call":
+                greeting_prompt = (
+                    "[SYSTEM DIRECTIVE: SPOKEN OWNER BRIEFING] Master Aman Kumar has connected from his mobile device. "
+                    "Speak immediately aloud in Hindi with commanding warmth and crisp audio (1-2 short sentences): "
+                    "'नमस्ते अमन जी! राहु ऑटोनॉमस वॉयस कोर रेंडर क्लाउड पर 24/7 सक्रिय है। आज के लिए क्या निर्देश हैं?'"
+                )
+                await session.send_client_content(
+                    turns=[types.Content(role="user", parts=[types.Part(text=greeting_prompt)])],
+                    turn_complete=True
+                )
 
             async def downstream():
                 try:
@@ -1497,6 +1502,11 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                     )
                                 except Exception as txt_err:
                                     print(f"[GeminiLive Text Send Warning]: {txt_err}")
+                        elif m_type == "ping":
+                            try:
+                                await websocket.send_text(json.dumps({"type": "pong"}))
+                            except Exception:
+                                pass
                 except (WebSocketDisconnect, asyncio.CancelledError):
                     print("[GeminiLive Upstream] Client disconnected.")
                 except Exception as up_err:
