@@ -1234,11 +1234,11 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
         "  3. When Master Aman finishes speaking to the caller and tells you to resume (e.g. 'अब आप इनसे बात कर सकते हो', 'राहु अब आप संभालो', 'आप बात कीजिए', 'Rahu you take over'):\n"
         "     - Immediately call the 'resume_ai' tool.\n"
         "     - Resume seamlessly with the caller in their language: 'जी, मैं वापस लाइन पर हूँ, बताइए...' or 'Yes, I am back on the line, please go ahead...'\n"
-        "  4. 3-Way Conference Merging (कॉल मर्ज करना):\n"
+        "  4. 3-Way Conference Merging & Number Verification Directives:\n"
         "     - When Master Aman asks to merge a call or start a conference without specifying who to add, ask first: 'जी अमन जी, आप किस नंबर या व्यक्ति को कॉन्फ्रेंस में जोड़ना चाहते हैं?'\n"
-        "     - When the person or number is specified (e.g. 'अनमोल जी / 9311190888' or other number), then call the 'merge_conference_call' tool.\n"
-        "     - Inform Master Aman/caller calmly: 'जी, मैं अभी लाइन पर जोड़ रहा हूँ, कृपया बने रहें।'\n"
-        "     - Master Aman will stay on the line listening while you speak in CONFERENCE mode.\n"
+        "     - When Master Aman gives a number and asks you to call or verify it (e.g. check if it's active or who is speaking):\n"
+        "       Politely explain: 'जी अमन जी, अभी हम दोनों इस फ़ोन लाइन पर जुड़े हैं। यदि आप चाहें तो मैं इस कॉल के बाद उस नंबर पर डायल करके जाँच करूँ, या फिर इसी कॉल में उन्हें कॉन्फ्रेंस पर जोड़ लूँ? जैसा आपका आदेश हो।'\n"
+        "     - Call the 'merge_conference_call' tool ONLY when Master Aman explicitly instructs you to conference/merge them into this active call now.\n"
         "  5. Web Search Tool:\n"
         "     - Whenever a caller or Master Aman asks for real-time external info, websites, or details not in memory, call the 'web_search' tool to retrieve live factual data.\n"
     )
@@ -1572,7 +1572,6 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                     if sc.turn_complete:
                                         print("[GeminiLive Cloud Runner] Model turn completed, awaiting next input")
                                         await websocket.send_text(json.dumps({"type": "turnComplete"}))
-                            break
                         except asyncio.CancelledError:
                             break
                         except Exception as rec_err:
