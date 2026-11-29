@@ -1573,11 +1573,12 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                     if sc.turn_complete:
                                         print("[GeminiLive Cloud Runner] Model turn completed, awaiting next input")
                                         await websocket.send_text(json.dumps({"type": "turnComplete"}))
+                            break
                         except asyncio.CancelledError:
                             break
                         except Exception as rec_err:
-                            print(f"[GeminiLive Receive Loop Warning]: {rec_err}")
-                            await asyncio.sleep(0.05)
+                            print(f"[GeminiLive Session Closed / Error]: {rec_err}")
+                            break
                 except asyncio.CancelledError:
                     pass
                 except Exception as down_err:
@@ -1597,8 +1598,8 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                     await session.send_realtime_input(
                                         audio=types.Blob(data=pcm_bytes, mime_type="audio/pcm;rate=16000")
                                     )
-                                except Exception as aud_err:
-                                    print(f"[GeminiLive Audio Send Warning]: {aud_err}")
+                                except Exception:
+                                    pass
                         elif m_type == "video":
                             b64_frame = msg.get("frame")
                             if b64_frame:
@@ -1607,8 +1608,8 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                     await session.send_realtime_input(
                                         video=types.Blob(data=jpeg_bytes, mime_type="image/jpeg")
                                     )
-                                except Exception as vid_err:
-                                    print(f"[GeminiLive Video Send Warning]: {vid_err}")
+                                except Exception:
+                                    pass
                         elif m_type == "text":
                             txt = msg.get("text", "")
                             if txt:
@@ -1617,13 +1618,19 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                         turns=[types.Content(role="user", parts=[types.Part(text=txt)])],
                                         turn_complete=True
                                     )
-                                except Exception as txt_err:
-                                    print(f"[GeminiLive Text Send Warning]: {txt_err}")
+                                except Exception:
+                                    pass
                         elif m_type == "ping":
                             try:
+                                # Keep Gemini Live session warm and active by sending 100ms of PCM silence
+                                silence = b'\x00' * 3200
+                                await session.send_realtime_input(
+                                    audio=types.Blob(data=silence, mime_type="audio/pcm;rate=16000")
+                                )
                                 await websocket.send_text(json.dumps({"type": "pong"}))
-                            except Exception:
-                                pass
+                            except Exception as ping_err:
+                                print(f"[GeminiLive Ping / Keepalive Error]: {ping_err}")
+                                break
                 except (WebSocketDisconnect, asyncio.CancelledError):
                     print("[GeminiLive Upstream] Client disconnected.")
                 except Exception as up_err:
