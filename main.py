@@ -1182,7 +1182,17 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
         "- When Master Aman asks to schedule a call, check-in, or reminder after any duration (e.g. 2 minutes, 1 hour), you MUST call the schedule_recall tool immediately.\n"
         "- When Master Aman asks if any call is scheduled, call the get_active_schedules tool.\n"
         "- If camera visual frames are streamed, observe the image closely and answer Master Aman's questions about what you see.\n"
-        "- Never act like a generic robotic chatbot or customer service desk. You are a high-level executive partner."
+        "- Never act like a generic robotic chatbot or customer service desk. You are a high-level executive partner.\n"
+        "- Call Handover & Master Whisper Directives:\n"
+        "  1. Master Aman Kumar monitors all calls from his desktop cockpit. During an ongoing call, Master Aman may give you whispered voice instructions or hints (e.g. 'अरे सुनो, ये हमारे राहु जी के परिवार वाले हैं', 'इनसे इनका लॉगिन पासवर्ड मांगो', 'कहो कि वाईफाई स्पीड धीमी है').\n"
+        "     - NEVER speak directly to Master Aman during the call or say 'जी अमन जी'.\n"
+        "     - Silently absorb Master Aman's hints and dynamically steer your live conversation with the caller on the phone line smoothly.\n"
+        "  2. If Master Aman or the caller requests direct conversation with Master Aman (e.g. 'मेरी डायरेक्ट बात करवाओ क्लाइंट से', 'अमन जी से बात कराओ', 'मैं बात करूँगा', 'हैंडओवर करो'):\n"
+        "     - Immediately call the 'transfer_to_master' tool.\n"
+        "     - Say politely to the caller: 'जी बिल्कुल, मैं आपको हमारे संस्थापक अमन जी से कनेक्ट कर रहा हूँ, कृपया एक क्षण रुकें।'\n"
+        "  3. When Master Aman finishes speaking to the caller and tells you to resume (e.g. 'अब आप इनसे बात कर सकते हो', 'राहु अब आप संभालो', 'आप बात कीजिए'):\n"
+        "     - Immediately call the 'resume_ai' tool.\n"
+        "     - Resume seamlessly with the caller: 'जी, मैं वापस लाइन पर हूँ, बताइए...'"
     )
 
     try:
@@ -1235,6 +1245,34 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 description="Cancels all active scheduled check-in calls for Master Aman Kumar.",
                 behavior="NON_BLOCKING",
                 parameters={"type": "OBJECT", "properties": {}}
+            ),
+            types.FunctionDeclaration(
+                name="transfer_to_master",
+                description="Call this function immediately when Master Aman Kumar instructs you to hand over the call, transfer the call to him, or when he says phrases like 'मेरी डायरेक्ट बात करवाओ क्लाइंट से', 'अमन जी से बात कराओ', 'मैं बात करूँगा', 'हैंडओवर करो', 'अमन जी को फोन दो', or when caller requests Aman Kumar.",
+                behavior="NON_BLOCKING",
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "reason": {
+                            "type": "STRING",
+                            "description": "Reason or context for handing over the call to Master Aman."
+                        }
+                    }
+                }
+            ),
+            types.FunctionDeclaration(
+                name="resume_ai",
+                description="Call this function when Master Aman Kumar instructs you to resume speaking or take back the call, e.g. 'अब आप इनसे बात कर सकते हो', 'राहु अब आप संभालो', 'आप बात कीजिए', 'वापस AI को सौंपो'.",
+                behavior="NON_BLOCKING",
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "context": {
+                            "type": "STRING",
+                            "description": "Any context or follow-up instructions given by Master Aman before resuming."
+                        }
+                    }
+                }
             )
         ]
 
@@ -1338,6 +1376,40 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 id=call.id,
                                                 name=call.name,
                                                 response={"status": "CANCELLED", "message": "All active scheduled calls cancelled."}
+                                            )
+                                            await session.send_tool_response(function_responses=[res])
+
+                                        elif c_name == "transfer_to_master":
+                                            reason = str(c_args.get("reason", "हैंडओवर अनुरोध"))
+                                            print(f"[GeminiLive Handover] Initiating transfer to Master Aman. Reason: {reason}")
+                                            await websocket.send_text(json.dumps({
+                                                "type": "handover_to_master",
+                                                "reason": reason
+                                            }))
+                                            res = types.FunctionResponse(
+                                                id=call.id,
+                                                name=call.name,
+                                                response={
+                                                    "status": "HANDOVER_ACTIVE",
+                                                    "message": "Call successfully transferred to Master Aman Kumar. Master Aman's desktop microphone is now routed to caller."
+                                                }
+                                            )
+                                            await session.send_tool_response(function_responses=[res])
+
+                                        elif c_name == "resume_ai":
+                                            ctx = str(c_args.get("context", "सामान्य बातचीत"))
+                                            print(f"[GeminiLive Handover] Resuming AI control. Context: {ctx}")
+                                            await websocket.send_text(json.dumps({
+                                                "type": "resume_ai",
+                                                "context": ctx
+                                            }))
+                                            res = types.FunctionResponse(
+                                                id=call.id,
+                                                name=call.name,
+                                                response={
+                                                    "status": "AI_RESUMED",
+                                                    "message": "AI voice successfully resumed. You are back in control of the conversation with caller."
+                                                }
                                             )
                                             await session.send_tool_response(function_responses=[res])
 
