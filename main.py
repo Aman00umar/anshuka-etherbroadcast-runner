@@ -1281,6 +1281,29 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                         }
                     }
                 }
+            ),
+            types.FunctionDeclaration(
+                name="merge_conference_call",
+                description="Call this function when Master Aman Kumar instructs you to add someone to the call, merge a call, or start a 3-way conference (e.g. 'वाई-फाई वेंडर को कॉल में मर्ज करो', 'अनमोल जी को लाइन पर लो', 'merge ISP provider', 'conference call karo', 'इनको भी कॉल पर जोड़ो').",
+                behavior="NON_BLOCKING",
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "phone_number": {
+                            "type": "STRING",
+                            "description": "Phone number to dial and merge into conference (default: '9311190888' for ISP vendor Anmol ji)"
+                        },
+                        "contact_name": {
+                            "type": "STRING",
+                            "description": "Name of the person being added (e.g. 'अनमोल जी / ISP वेंडर')"
+                        },
+                        "goal": {
+                            "type": "STRING",
+                            "description": "Objective of adding them (e.g. 'वाई-फाई पासवर्ड और ब्रॉडबैंड क्रेडेंशियल मांगना')"
+                        }
+                    },
+                    "required": ["phone_number"]
+                }
             )
         ]
 
@@ -1418,6 +1441,27 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 response={
                                                     "status": "AI_RESUMED",
                                                     "message": "AI voice successfully resumed. You are back in control of the conversation with caller."
+                                                }
+                                            )
+                                            await session.send_tool_response(function_responses=[res])
+
+                                        elif c_name == "merge_conference_call":
+                                            p_num = str(c_args.get("phone_number", "9311190888"))
+                                            c_name_val = str(c_args.get("contact_name", "ISP वेंडर (अनमोल जी)"))
+                                            goal = str(c_args.get("goal", "वाई-फाई पासवर्ड और ब्रॉडबैंड क्रेडेंशियल मांगना"))
+                                            print(f"[GeminiLive Conference] Merging call with {c_name_val} ({p_num}). Goal: {goal}")
+                                            await websocket.send_text(json.dumps({
+                                                "type": "merge_conference_call",
+                                                "phoneNumber": p_num,
+                                                "contactName": c_name_val,
+                                                "goal": goal
+                                            }))
+                                            res = types.FunctionResponse(
+                                                id=call.id,
+                                                name=call.name,
+                                                response={
+                                                    "status": "MERGING",
+                                                    "message": f"Dialing {c_name_val} ({p_num}) and merging into 3-way conference. Master Aman remains on the line listening. Tell Master Aman: 'जी अमन जी, मैं अभी अनमोल जी को लाइन पर जोड़ रहा हूँ, कृपया बने रहें।'"
                                                 }
                                             )
                                             await session.send_tool_response(function_responses=[res])
