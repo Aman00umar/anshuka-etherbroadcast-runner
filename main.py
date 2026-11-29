@@ -1192,6 +1192,9 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
             init_json = json.loads(init_data)
             if init_json.get("type") == "init":
                 voice_name = init_json.get("voiceName") or voice_name
+                custom_prompt = init_json.get("botConfig", {}).get("customPrompt")
+                if custom_prompt:
+                    system_instruction = custom_prompt + "\n\n" + system_instruction
         except (asyncio.TimeoutError, json.JSONDecodeError):
             pass
         except Exception as e:
@@ -1235,6 +1238,11 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
             )
         ]
 
+        tools = [
+            {"google_search": {}},
+            {"function_declarations": [t.model_dump(exclude_none=True) for t in live_tools]}
+        ]
+
         config = {
             "response_modalities": ["AUDIO"],
             "speech_config": {
@@ -1246,7 +1254,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
             },
             "output_audio_transcription": {},
             "input_audio_transcription": {},
-            "tools": [{"function_declarations": [t.model_dump(exclude_none=True) for t in live_tools]}],
+            "tools": tools,
             "system_instruction": system_instruction
         }
 
