@@ -1363,6 +1363,25 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                     },
                     "required": ["query"]
                 }
+            ),
+            types.FunctionDeclaration(
+                name="send_sms",
+                description="Sends a real-time cellular SMS or web link directly from Master Aman's phone SIM card to a phone number (e.g. when asked to send a message, link like https://anshuka.in, or when caller does not have WhatsApp/Instagram).",
+                behavior="NON_BLOCKING",
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "phone_number": {
+                            "type": "STRING",
+                            "description": "Target phone number (optional — if omitted, sends to the current caller's number)."
+                        },
+                        "message": {
+                            "type": "STRING",
+                            "description": "The exact SMS text or link to send."
+                        }
+                    },
+                    "required": ["message"]
+                }
             )
         ]
 
@@ -1534,6 +1553,26 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 response={
                                                     "query": q,
                                                     "results": search_results
+                                                }
+                                            )
+                                            await session.send_tool_response(function_responses=[res])
+
+                                        elif c_name == "send_sms":
+                                            p_num = str(c_args.get("phone_number", "")).strip()
+                                            sms_msg = str(c_args.get("message", "")).strip()
+                                            print(f"[GeminiLive SMS] Dispatching cellular SMS to '{p_num or 'current_caller'}': {sms_msg}")
+                                            await websocket.send_text(json.dumps({
+                                                "type": "send_sms",
+                                                "phoneNumber": p_num,
+                                                "message": sms_msg
+                                            }))
+                                            res = types.FunctionResponse(
+                                                id=call.id,
+                                                name=call.name,
+                                                response={
+                                                    "status": "SMS_DISPATCHED",
+                                                    "phone_number": p_num or "current_caller",
+                                                    "message": sms_msg
                                                 }
                                             )
                                             await session.send_tool_response(function_responses=[res])
