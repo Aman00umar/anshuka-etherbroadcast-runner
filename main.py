@@ -1228,9 +1228,9 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
         "  1. Master Aman Kumar monitors all calls from his desktop cockpit. During an ongoing call, Master Aman may give you whispered voice instructions or hints in Hindi or English (e.g. 'अरे सुनो, ये हमारे राहु जी के परिवार वाले हैं', 'इनसे इनका लॉगिन पासवर्ड मांगो', 'कहो कि वाईफाई स्पीड धीमी है').\n"
         "     - NEVER speak directly to Master Aman during the call or say 'जी अमन जी'.\n"
         "     - Silently absorb Master Aman's hints and dynamically steer your live conversation with the caller in the caller's spoken language.\n"
-        "  2. If Master Aman or the caller requests direct conversation with Master Aman (e.g. 'मेरी डायरेक्ट बात करवाओ क्लाइंट से', 'अमन जी से बात कराओ', 'मैं बात करूँगा', 'हैंडओवर करो', 'transfer to Aman', 'connect me to Aman'):\n"
-        "     - Immediately call the 'transfer_to_master' tool.\n"
-        "     - Say politely to the caller in their language (e.g. 'जी बिल्कुल, मैं आपको हमारे संस्थापक अमन जी से कनेक्ट कर रहा हूँ, कृपया एक क्षण रुकें।'):\n"
+        "  2. If Master Aman or the caller EXPLICITLY requests a call transfer/handover (e.g. 'मेरी डायरेक्ट बात करवाओ', 'अमन जी से बात कराओ', 'मैं बात करूँगा', 'हैंडओवर करो', 'transfer to Aman', 'connect me to Aman'):\n"
+        "     - ONLY call 'transfer_to_master' when there is an explicit transfer/handover verb. NEVER call 'transfer_to_master' if someone merely says the name 'Aman' or 'Aman Kumar' without asking to transfer.\n"
+        "     - Say politely to the caller: 'जी बिल्कुल, मैं आपको हमारे संस्थापक अमन जी से कनेक्ट कर रहा हूँ, कृपया एक क्षण रुकें।':\n"
         "  3. When Master Aman finishes speaking to the caller and tells you to resume (e.g. 'अब आप इनसे बात कर सकते हो', 'राहु अब आप संभालो', 'आप बात कीजिए', 'Rahu you take over'):\n"
         "     - Immediately call the 'resume_ai' tool.\n"
         "     - Resume seamlessly with the caller in their language: 'जी, मैं वापस लाइन पर हूँ, बताइए...' or 'Yes, I am back on the line, please go ahead...'\n"
@@ -1300,7 +1300,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
             ),
             types.FunctionDeclaration(
                 name="transfer_to_master",
-                description="Call this function immediately when Master Aman Kumar instructs you to hand over the call, transfer the call to him, or when he says phrases like 'मेरी डायरेक्ट बात करवाओ क्लाइंट से', 'अमन जी से बात कराओ', 'मैं बात करूँगा', 'हैंडओवर करो', 'अमन जी को फोन दो', or when caller requests Aman Kumar.",
+                description="Call this function ONLY when Master Aman Kumar or the caller EXPLICITLY asks to transfer/handover the call (e.g., 'मेरी डायरेक्ट बात करवाओ', 'अमन जी से बात कराओ', 'हैंडओवर करो', 'transfer to Aman', 'connect me to Aman'). NEVER call this just because someone mentions the name 'Aman' or 'Aman Kumar'.",
                 behavior="NON_BLOCKING",
                 parameters={
                     "type": "OBJECT",
