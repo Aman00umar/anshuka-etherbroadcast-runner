@@ -25,15 +25,34 @@ import asyncio
 import threading
 from datetime import datetime, timezone
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from google import genai
 from google.genai import types
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 from typing import List, Optional, Dict, Any
 from PIL import Image, ImageDraw, ImageFont
 from audio_effects import build_mastered_broadcast_audio
+from device_bridge import (
+    bridge_manager,
+    handle_device_adb_ws,
+    handle_device_bridge_ws,
+    handle_mobile_events_ws,
+    mobile_router,
+    render_telephony_dashboard_html,
+    telephony_router,
+)
 
-app = FastAPI(title="Anshuka EtherBroadcast Multi-Scene Cloud Runner", version="2.6.0")
+app = FastAPI(title="Anshuka EtherBroadcast & Sovereign 24/7 Telephony Cloud Runner", version="2.7.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+app.include_router(telephony_router)
+app.include_router(mobile_router)
 
 # Concurrency lock to prevent multiple FFmpeg rendering pipelines from running simultaneously on 512MB RAM
 PIPELINE_LOCK = threading.Lock()
@@ -785,14 +804,39 @@ def publish_instagram_reel(token, ig_user_id, public_video_url, caption):
 
 @app.get("/health")
 def health():
+    snap = bridge_manager.get_status_snapshot()
     return {
         "status": "active",
-        "service": "Anshuka EtherBroadcast 24/7 Cloud Runner (Multi-Scene)",
+        "service": "Anshuka EtherBroadcast & Sovereign 24/7 Telephony Cloud Runner",
         "ethos": "सच्चाई की वेल्थ — अमन टेक सॉल्यूशंस",
-        "platform": "Render Serverless Cloud",
+        "platform": "Render Serverless Cloud + Cloudflare",
+        "cloudEndpoint": "https://cloud.anshuka.in",
         "independentMode": True,
-        "multiSceneEnabled": True
+        "multiSceneEnabled": True,
+        "telephonyBridgeEnabled": True,
+        "connectedDevices": snap["connectedCount"],
+        "adbTunnelReady": snap["adbTunnelReady"],
     }
+
+
+@app.get("/telephony", response_class=HTMLResponse)
+def telephony_dashboard():
+    return HTMLResponse(content=render_telephony_dashboard_html())
+
+
+@app.websocket("/api/device-bridge")
+async def device_bridge_ws(websocket: WebSocket):
+    await handle_device_bridge_ws(websocket)
+
+
+@app.websocket("/api/device-adb")
+async def device_adb_ws(websocket: WebSocket):
+    await handle_device_adb_ws(websocket)
+
+
+@app.websocket("/api/mobile/events")
+async def mobile_events_ws(websocket: WebSocket):
+    await handle_mobile_events_ws(websocket)
 
 @app.get("/media/{filename}")
 def serve_media(filename: str):
@@ -1245,6 +1289,9 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
 
     is_owner = True
     persona_mode = "owner"
+    background_standby = False
+    caller_number = ""
+    initial_prompt = ""
     try:
         # Wait for optional initial configuration frame with 3s timeout
         try:
@@ -1254,13 +1301,57 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 voice_name = init_json.get("voiceName") or voice_name
                 is_owner = bool(init_json.get("isOwner", True))
                 persona_mode = str(init_json.get("personaMode", "owner"))
+                background_standby = bool(init_json.get("backgroundStandby", False))
+                caller_number = str(init_json.get("callerNumber") or "").strip()
+                initial_prompt = str(init_json.get("initialPrompt") or "").strip()
                 custom_prompt = init_json.get("botConfig", {}).get("customPrompt")
                 if custom_prompt:
-                    system_instruction = custom_prompt + "\n\n" + system_instruction
+                    system_instruction = str(custom_prompt).strip() + "\n\n" + system_instruction
         except (asyncio.TimeoutError, json.JSONDecodeError):
             pass
         except Exception as e:
             print(f"[GeminiLive Cloud Runner] Init frame warning: {e}")
+
+        if background_standby:
+            bridge_manager.standby_live_sockets.add(websocket)
+            await websocket.send_text(json.dumps({
+                "type": "ready",
+                "mode": "standby",
+                "server": "Render + Cloudflare 24/7"
+            }))
+            try:
+                while True:
+                    raw = await websocket.receive_text()
+                    try:
+                        msg = json.loads(raw)
+                        if msg.get("type") == "ping":
+                            await websocket.send_text(json.dumps({"type": "pong", "ts": int(time.time() * 1000)}))
+                    except json.JSONDecodeError:
+                        pass
+            except (WebSocketDisconnect, asyncio.CancelledError):
+                pass
+            finally:
+                bridge_manager.standby_live_sockets.discard(websocket)
+            return
+
+        is_in_call = persona_mode in ("in_call", "in_call_attendant", "in_call_copilot")
+        if is_in_call:
+            caller_label = caller_number or "अज्ञात कॉलर"
+            in_call_header = (
+                f"ACTIVE LIVE PHONE CALL MODE ({persona_mode}) | CALLER: {caller_label}\n"
+                "You are Rahu (राहु — pronounced 'Rahu' rhyming with Bahu, NEVER 'Rahul'), Master Aman Kumar's sovereign AI phone attendant.\n"
+                "- You are currently talking directly on a live phone call (NOT an owner idle briefing). NEVER say 'नमस्ते अमन जी! राहु ऑटोनॉमस वॉयस कोर...' unless Master Aman himself speaks to you!\n"
+                "- Strict Language Rule: Speak ONLY polite Hindi / natural Hinglish or English to match the caller cleanly. Do NOT hallucinate Japanese/Chinese/Korean words from phone line noise.\n"
+                "- Keep turns brief, natural, respectful (1-2 spoken sentences).\n"
+                "- If [OWNER WHISPER DIRECTIVE] arrives, obey it silently with the caller without exposing the whisper.\n"
+            )
+            if persona_mode == "in_call_copilot":
+                in_call_header += (
+                    "- CO-PILOT PASSIVE MODE: Master Aman himself answered this call and is speaking. Stay COMPLETELY SILENT while he talks unless explicitly addressed or unmuted!\n"
+                )
+            if initial_prompt:
+                in_call_header += f"\nSpecific Call Objective / Context:\n{initial_prompt}\n"
+            system_instruction = in_call_header + "\n" + system_instruction
 
         live_tools = [
             types.FunctionDeclaration(
@@ -1405,15 +1496,34 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
         }
 
         async with client.aio.live.connect(model="gemini-3.8-live", config=config) as session:
-            print(f"[GeminiLive Cloud Runner] Live session established with voice {voice_name}")
-            await websocket.send_text(json.dumps({"type": "session_established", "voiceName": voice_name}))
+            print(f"[GeminiLive Cloud Runner] Live session established (voice={voice_name}, mode={persona_mode}, caller={caller_number or 'none'})")
+            await websocket.send_text(json.dumps({"type": "session_established", "voiceName": voice_name, "personaMode": persona_mode}))
+            await websocket.send_text(json.dumps({"type": "ready", "voiceName": voice_name, "personaMode": persona_mode}))
 
-            # Only speak owner greeting if this is Master Aman's personal app, NOT a telephony in-call line
-            if is_owner and persona_mode != "in_call":
+            if persona_mode == "in_call_copilot":
+                # Co-pilot listens silently while Aman speaks directly to the caller
+                pass
+            elif is_in_call:
+                if initial_prompt:
+                    call_start_prompt = (
+                        f"[SYSTEM DIRECTIVE: LIVE PHONE CALL ACTIVE] Caller on the line: {caller_number or 'unknown'}. "
+                        f"Follow these call instructions immediately in polite Hindi/Hinglish: {initial_prompt}"
+                    )
+                else:
+                    call_start_prompt = (
+                        f"[SYSTEM DIRECTIVE: LIVE PHONE CALL ANSWERED] Caller ({caller_number or 'अज्ञात कॉलर'}) is listening right now. "
+                        "Speak immediately in crisp, polite natural Hindi (1 short sentence): "
+                        "'नमस्ते! मैं अमन कुमार जी का एआई असिस्टेंट राहु बोल रहा हूँ। बताइए, मैं आपकी क्या मदद कर सकता हूँ?'"
+                    )
+                await session.send_client_content(
+                    turns=[types.Content(role="user", parts=[types.Part(text=call_start_prompt)])],
+                    turn_complete=True
+                )
+            elif is_owner:
                 greeting_prompt = (
                     "[SYSTEM DIRECTIVE: SPOKEN OWNER BRIEFING] Master Aman Kumar has connected from his mobile device. "
                     "Speak immediately aloud in Hindi with commanding warmth and crisp audio (1-2 short sentences): "
-                    "'नमस्ते अमन जी! राहु ऑटोनॉमस वॉयस कोर रेंडर क्लाउड पर 24/7 सक्रिय है। आज के लिए क्या निर्देश हैं?'"
+                    "'नमस्ते अमन जी! राहु ऑटोनॉमस वॉयस कोर रेंडर और क्लाउडफ्लेयर क्लाउड पर 24/7 सक्रिय है। आज के लिए क्या निर्देश हैं?'"
                 )
                 await session.send_client_content(
                     turns=[types.Content(role="user", parts=[types.Part(text=greeting_prompt)])],
@@ -1637,16 +1747,16 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                     )
                                 except Exception:
                                     pass
-                        elif m_type == "video":
-                            b64_frame = msg.get("frame")
+                        elif m_type in ("video", "video_frame"):
+                            b64_frame = msg.get("frame") or msg.get("image") or msg.get("data")
                             if b64_frame:
                                 try:
                                     jpeg_bytes = base64.b64decode(b64_frame)
                                     await session.send_realtime_input(
                                         video=types.Blob(data=jpeg_bytes, mime_type="image/jpeg")
                                     )
-                                except Exception:
-                                    pass
+                                except Exception as vid_err:
+                                    print(f"[GeminiLive Video Warning]: {vid_err}")
                         elif m_type == "text":
                             txt = msg.get("text", "")
                             if txt:
@@ -1655,8 +1765,27 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                         turns=[types.Content(role="user", parts=[types.Part(text=txt)])],
                                         turn_complete=True
                                     )
-                                except Exception:
-                                    pass
+                                except Exception as txt_err:
+                                    print(f"[GeminiLive Text Warning]: {txt_err}")
+                        elif m_type == "client_content":
+                            try:
+                                raw_turns = msg.get("turns") or []
+                                content_turns = []
+                                for t in raw_turns:
+                                    role = str(t.get("role") or "user")
+                                    parts = [types.Part(text=str(p.get("text"))) for p in (t.get("parts") or []) if p.get("text")]
+                                    if parts:
+                                        content_turns.append(types.Content(role=role, parts=parts))
+                                if content_turns:
+                                    await session.send_client_content(
+                                        turns=content_turns,
+                                        turn_complete=bool(msg.get("turnComplete", True))
+                                    )
+                            except Exception as cc_err:
+                                print(f"[GeminiLive ClientContent Warning]: {cc_err}")
+                        elif m_type == "set_copilot_mode":
+                            enabled = bool(msg.get("enabled", True))
+                            print(f"[GeminiLive Co-Pilot] Mode set passive={enabled}")
                         elif m_type == "ping":
                             try:
                                 # Keep Gemini Live session warm and active by sending 100ms of PCM silence
