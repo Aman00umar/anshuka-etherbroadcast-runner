@@ -34,6 +34,7 @@ from pydantic import BaseModel
 from typing import List, Optional, Dict, Any
 from PIL import Image, ImageDraw, ImageFont
 from audio_effects import build_mastered_broadcast_audio
+from audio_recorder import CloudSessionAudioRecorder
 from device_bridge import (
     bridge_manager,
     handle_device_adb_ws,
@@ -1294,6 +1295,9 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
     background_standby = False
     caller_number = ""
     initial_prompt = ""
+    recording_session_id = f"cr_{int(time.time() * 1000)}"
+    client_has_local_recorder = False
+    session_recorder: Optional[CloudSessionAudioRecorder] = None
     try:
         # Wait for optional initial configuration frame with 3s timeout
         try:
@@ -1306,6 +1310,10 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 background_standby = bool(init_json.get("backgroundStandby", False))
                 caller_number = str(init_json.get("callerNumber") or "").strip()
                 initial_prompt = str(init_json.get("initialPrompt") or "").strip()
+                rec_sid = str(init_json.get("recordingSessionId") or "").strip()
+                if rec_sid:
+                    recording_session_id = rec_sid
+                client_has_local_recorder = bool(init_json.get("clientHasLocalRecorder", False))
                 custom_prompt = init_json.get("botConfig", {}).get("customPrompt")
                 if custom_prompt:
                     system_instruction = str(custom_prompt).strip() + "\n\n" + system_instruction
@@ -1337,6 +1345,12 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
             return
 
         is_in_call = persona_mode in ("in_call", "in_call_attendant", "in_call_copilot")
+        session_recorder = CloudSessionAudioRecorder(
+            session_id=recording_session_id,
+            caller_number=caller_number or "Aman Kumar",
+            persona_mode=persona_mode,
+            client_has_local_recorder=client_has_local_recorder,
+        )
         if is_in_call:
             caller_label = caller_number or "अज्ञात कॉलर"
             in_call_header = (
@@ -1720,21 +1734,32 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                             if part.inline_data and part.inline_data.data and not ai_muted_handover:
                                                 raw_d = part.inline_data.data
                                                 if isinstance(raw_d, bytes):
+                                                    pcm_out = raw_d
                                                     b64_audio = base64.b64encode(raw_d).decode("utf-8")
                                                 else:
                                                     b64_audio = str(raw_d)
+                                                    try:
+                                                        pcm_out = base64.b64decode(b64_audio)
+                                                    except Exception:
+                                                        pcm_out = b""
+                                                if pcm_out and session_recorder is not None:
+                                                    session_recorder.append_ai_pcm(pcm_out, 24000)
                                                 await websocket.send_text(json.dumps({"type": "audio", "audio": b64_audio}))
                                             if part.text and not ai_muted_handover:
                                                 await websocket.send_text(json.dumps({"type": "output_transcript", "text": part.text, "isDelta": False}))
                                     
                                     # Forward real-time streaming transcripts
                                     if sc.output_transcription and sc.output_transcription.text:
+                                        if session_recorder is not None:
+                                            session_recorder.append_transcript("AI", sc.output_transcription.text)
                                         await websocket.send_text(json.dumps({
                                             "type": "output_transcript",
                                             "text": sc.output_transcription.text,
                                             "isDelta": True
                                         }))
                                     if sc.input_transcription and sc.input_transcription.text:
+                                        if session_recorder is not None:
+                                            session_recorder.append_transcript("Caller", sc.input_transcription.text)
                                         await websocket.send_text(json.dumps({
                                             "type": "input_transcript",
                                             "text": sc.input_transcription.text,
@@ -1755,6 +1780,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                     print(f"[GeminiLive Downstream Error]: {down_err}")
 
             async def upstream():
+                nonlocal ai_muted_handover
                 try:
                     while True:
                         raw = await websocket.receive_text()
@@ -1765,6 +1791,12 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                             if b64_audio:
                                 try:
                                     pcm_bytes = base64.b64decode(b64_audio)
+                                    if session_recorder is not None:
+                                        session_recorder.append_upstream_pcm(
+                                            pcm_bytes,
+                                            is_copilot_or_handover=ai_muted_handover,
+                                            is_in_call=is_in_call,
+                                        )
                                     await session.send_realtime_input(
                                         audio=types.Blob(data=pcm_bytes, mime_type="audio/pcm;rate=16000")
                                     )
@@ -1807,7 +1839,6 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                             except Exception as cc_err:
                                 print(f"[GeminiLive ClientContent Warning]: {cc_err}")
                         elif m_type == "set_copilot_mode":
-                            nonlocal ai_muted_handover
                             enabled = bool(msg.get("enabled", True))
                             ai_muted_handover = enabled
                             print(f"[GeminiLive Co-Pilot] Mode set passive={enabled}")
@@ -1848,6 +1879,12 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
             await websocket.close(code=1011, reason=err_msg[:120])
         except Exception:
             pass
+    finally:
+        if session_recorder is not None:
+            try:
+                session_recorder.finalize(upload_if_needed=(is_in_call and not client_has_local_recorder))
+            except Exception as rec_fin_err:
+                print(f"[CloudAudioRecorder] Finalize warning: {rec_fin_err}")
 
 @app.on_event("startup")
 async def startup_event():

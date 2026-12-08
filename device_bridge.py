@@ -305,15 +305,55 @@ class CloudDeviceBridgeManager:
                 self._persist_call_record(record)
             state["activeCall"] = None
             print(f"[CloudBridge:{device_id}] Call ended")
+        elif m_type == "CALL_RECORDING_READY":
+            rec_sid = str(msg.get("recordingSessionId") or "").strip()
+            playback_url = str(msg.get("remotePlaybackUrl") or "").strip()
+            tracks_summary = str(msg.get("tracksSummary") or "").strip()
+            audio_tracks = {
+                k: msg.get(k)
+                for k in ("localCombinedPath", "localAiPath", "localUserPath", "localClientPath", "localCallLinePath")
+                if msg.get(k)
+            }
+            if playback_url:
+                audio_tracks["remoteCombinedUrl"] = playback_url
+                for track_name in ("ai", "user", "client", "call_line"):
+                    audio_tracks[f"remote_{track_name}"] = f"https://anshuka.in/api/live/recording/audio?sessionId={rec_sid}&track={track_name}"
+
+            matched = next((c for c in self.recent_call_logs if c.get("deviceId") == device_id and not c.get("recordingSessionId")), None)
+            if matched:
+                matched["recordingSessionId"] = rec_sid
+                matched["audioTracks"] = audio_tracks
+                if tracks_summary:
+                    matched["tracksSummary"] = tracks_summary
+                self._persist_call_record(matched, prepend=False)
+            elif rec_sid:
+                record = {
+                    "id": f"call_{now_ms}",
+                    "deviceId": device_id,
+                    "caller": str(msg.get("callerNumber") or "Unknown"),
+                    "channel": str(msg.get("channel") or "cellular"),
+                    "direction": str(msg.get("direction") or "inbound"),
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "durationSeconds": int(msg.get("durationSeconds") or 0),
+                    "turnsCount": 0,
+                    "transcript": [],
+                    "recordingSessionId": rec_sid,
+                    "audioTracks": audio_tracks,
+                    "tracksSummary": tracks_summary,
+                    "handledBy": "Phone Hardware Recorder",
+                }
+                self._persist_call_record(record)
+            print(f"[CloudBridge:{device_id}] Attached recording {rec_sid} ({tracks_summary})")
         elif m_type == "CMD_RESULT":
             cmd_id = str(msg.get("commandId") or "")
             fut = self.pending_commands.pop(cmd_id, None)
             if fut and not fut.done():
                 fut.set_result(msg)
 
-    def _persist_call_record(self, record: Dict[str, Any]) -> None:
-        self.recent_call_logs.insert(0, record)
-        del self.recent_call_logs[MAX_CALL_LOGS:]
+    def _persist_call_record(self, record: Dict[str, Any], prepend: bool = True) -> None:
+        if prepend:
+            self.recent_call_logs.insert(0, record)
+            del self.recent_call_logs[MAX_CALL_LOGS:]
 
         def _sync_worker() -> None:
             try:
