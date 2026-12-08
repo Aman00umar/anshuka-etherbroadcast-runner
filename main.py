@@ -24,6 +24,7 @@ import requests
 import asyncio
 import threading
 from datetime import datetime, timezone
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from google import genai
@@ -1272,10 +1273,11 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
         "  1. Master Aman Kumar monitors all calls from his desktop cockpit. During an ongoing call, Master Aman may give you whispered voice instructions or hints in Hindi or English (e.g. 'अरे सुनो, ये हमारे राहु जी के परिवार वाले हैं', 'इनसे इनका लॉगिन पासवर्ड मांगो', 'कहो कि वाईफाई स्पीड धीमी है').\n"
         "     - NEVER speak directly to Master Aman during the call or say 'जी अमन जी'.\n"
         "     - Silently absorb Master Aman's hints and dynamically steer your live conversation with the caller in the caller's spoken language.\n"
-        "  2. If Master Aman or the caller EXPLICITLY requests a call transfer/handover (e.g. 'मेरी डायरेक्ट बात करवाओ', 'अमन जी से बात कराओ', 'मैं बात करूँगा', 'हैंडओवर करो', 'transfer to Aman', 'connect me to Aman'):\n"
-        "     - FIRST ask for confirmation before muting yourself: 'अमन जी, क्या मैं कॉल आपको हैंडओवर (टेकओवर मोड ऑन) कर दूँ? कृपया हाँ बोलकर कन्फर्म करें।'\n"
-        "     - ONLY call 'transfer_to_master' AFTER Master Aman explicitly confirms ('हाँ', 'जी हाँ', 'करो', 'yes', 'ok'). NEVER call 'transfer_to_master' silently without confirmation or on mere mention of 'Aman Kumar'.\n"
-        "  3. When Master Aman finishes speaking to the caller and tells you to resume (e.g. 'अब आप इनसे बात कर सकते हो', 'राहु अब आप संभालो', 'आप बात कीजिए', 'Rahu you take over'):\n"
+        "  2. EXPLICIT OWNER SILENCE / TAKEOVER ('मैं बात करूँगा') vs CALLER HANDOVER:\n"
+        "     - ONLY silence yourself / hand over when Master Aman explicitly commands it by saying phrases like 'मैं बात करूँगा', 'Main baat karunga', 'मैं बात कर रहा हूँ', 'राहु चुप', 'रुक जाओ', or 'Take over'.\n"
+        "     - When Master Aman says 'मैं बात करूँगा' (or any explicit takeover/silence command above): IMMEDIATELY call the 'transfer_to_master' tool WITHOUT asking any confirmation question and remain COMPLETELY SILENT afterward (do not speak after calling it).\n"
+        "     - NEVER get interrupted, stop, or transfer on casual conversation, background voice, 'Hello', or mere mention of 'Aman'. If an external caller (not Aman) asks to talk to Aman, ask Master Aman politely before transferring.\n"
+        "  3. When Master Aman finishes speaking to the caller and tells you to resume (e.g. 'अब आप इनसे बात कर सकते हो', 'राहु अब आप संभालो', 'आप बात कीजिए', 'राहु बोलो', 'Rahu resume'):\n"
         "     - Immediately call the 'resume_ai' tool.\n"
         "     - Resume seamlessly with the caller in their language: 'जी, मैं वापस लाइन पर हूँ, बताइए...' or 'Yes, I am back on the line, please go ahead...'\n"
         "  4. 3-Way Conference Merging & Number Verification Directives:\n"
@@ -1391,7 +1393,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
             ),
             types.FunctionDeclaration(
                 name="transfer_to_master",
-                description="Call this function ONLY when Master Aman Kumar or the caller EXPLICITLY asks to transfer/handover the call (e.g., 'मेरी डायरेक्ट बात करवाओ', 'अमन जी से बात कराओ', 'हैंडओवर करो', 'transfer to Aman', 'connect me to Aman'). NEVER call this just because someone mentions the name 'Aman' or 'Aman Kumar'.",
+                description="Call immediately WITHOUT asking confirmation when Master Aman explicitly says 'मैं बात करूँगा', 'Main baat karunga', 'राहु चुप', 'Take over', or confirms handover. NEVER call on mere mention of Aman or casual noise.",
                 behavior="NON_BLOCKING",
                 parameters={
                     "type": "OBJECT",
@@ -1489,13 +1491,32 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                     }
                 }
             },
+            "realtime_input_config": {
+                "activity_handling": "NO_INTERRUPTION"
+            },
             "output_audio_transcription": {},
             "input_audio_transcription": {},
             "tools": tools,
             "system_instruction": system_instruction
         }
 
-        async with client.aio.live.connect(model="gemini-3.8-live", config=config) as session:
+        @asynccontextmanager
+        async def _connect_with_no_interruption_fallback():
+            try:
+                async with client.aio.live.connect(model="gemini-3.8-live", config=config) as sess:
+                    yield sess
+            except Exception as conn_err:
+                if "realtime_input_config" in config and any(k in str(conn_err).lower() for k in ("realtime", "activity", "unknown", "invalid", "unrecognized")):
+                    print(f"[GeminiLive Cloud Runner] Fallback connecting without realtime_input_config ({conn_err})")
+                    fallback_cfg = {k: v for k, v in config.items() if k != "realtime_input_config"}
+                    async with client.aio.live.connect(model="gemini-3.8-live", config=fallback_cfg) as sess:
+                        yield sess
+                else:
+                    raise
+
+        ai_muted_handover = (persona_mode == "in_call_copilot")
+
+        async with _connect_with_no_interruption_fallback() as session:
             print(f"[GeminiLive Cloud Runner] Live session established (voice={voice_name}, mode={persona_mode}, caller={caller_number or 'none'})")
             await websocket.send_text(json.dumps({"type": "session_established", "voiceName": voice_name, "personaMode": persona_mode}))
             await websocket.send_text(json.dumps({"type": "ready", "voiceName": voice_name, "personaMode": persona_mode}))
@@ -1599,7 +1620,9 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                             await session.send_tool_response(function_responses=[res])
 
                                         elif c_name == "transfer_to_master":
-                                            reason = str(c_args.get("reason", "हैंडओवर अनुरोध"))
+                                            nonlocal ai_muted_handover
+                                            ai_muted_handover = True
+                                            reason = str(c_args.get("reason", "मैं बात करूँगा (हैंडओवर)"))
                                             print(f"[GeminiLive Handover] Initiating transfer to Master Aman. Reason: {reason}")
                                             await websocket.send_text(json.dumps({
                                                 "type": "handover_to_master",
@@ -1610,12 +1633,13 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 name=call.name,
                                                 response={
                                                     "status": "HANDOVER_ACTIVE",
-                                                    "message": "Call successfully transferred to Master Aman Kumar. Master Aman's desktop microphone is now routed to caller."
+                                                    "message": "Handover complete. Stay completely silent while Master Aman speaks until resume_ai is called."
                                                 }
                                             )
                                             await session.send_tool_response(function_responses=[res])
 
                                         elif c_name == "resume_ai":
+                                            ai_muted_handover = False
                                             ctx = str(c_args.get("context", "सामान्य बातचीत"))
                                             print(f"[GeminiLive Handover] Resuming AI control. Context: {ctx}")
                                             await websocket.send_text(json.dumps({
@@ -1690,18 +1714,17 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                 if response.server_content:
                                     sc = response.server_content
                                     if sc.interrupted:
-                                        print("[GeminiLive Cloud Runner] User interrupted assistant speech (barge-in)")
-                                        await websocket.send_text(json.dumps({"type": "interrupted"}))
+                                        print("[GeminiLive Cloud Runner] Server interrupted signal suppressed unless explicit handover")
                                     if sc.model_turn:
                                         for part in sc.model_turn.parts:
-                                            if part.inline_data and part.inline_data.data:
+                                            if part.inline_data and part.inline_data.data and not ai_muted_handover:
                                                 raw_d = part.inline_data.data
                                                 if isinstance(raw_d, bytes):
                                                     b64_audio = base64.b64encode(raw_d).decode("utf-8")
                                                 else:
                                                     b64_audio = str(raw_d)
                                                 await websocket.send_text(json.dumps({"type": "audio", "audio": b64_audio}))
-                                            if part.text:
+                                            if part.text and not ai_muted_handover:
                                                 await websocket.send_text(json.dumps({"type": "output_transcript", "text": part.text, "isDelta": False}))
                                     
                                     # Forward real-time streaming transcripts
@@ -1784,7 +1807,9 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                             except Exception as cc_err:
                                 print(f"[GeminiLive ClientContent Warning]: {cc_err}")
                         elif m_type == "set_copilot_mode":
+                            nonlocal ai_muted_handover
                             enabled = bool(msg.get("enabled", True))
+                            ai_muted_handover = enabled
                             print(f"[GeminiLive Co-Pilot] Mode set passive={enabled}")
                         elif m_type == "ping":
                             try:

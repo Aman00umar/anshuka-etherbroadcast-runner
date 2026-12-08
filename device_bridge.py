@@ -176,6 +176,8 @@ class CloudDeviceBridgeManager:
         if msg.get("callState"):
             cs = str(msg["callState"])
             state["callState"] = "IN_CALL" if cs == "AI_ACTIVE" else cs
+            if state["callState"] == "IDLE":
+                state["activeCall"] = None
         if msg.get("audioRouteMode"):
             state["audioRouteMode"] = str(msg["audioRouteMode"])
         if isinstance(msg.get("permissions"), dict):
