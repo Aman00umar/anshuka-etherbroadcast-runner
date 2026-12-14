@@ -1237,7 +1237,7 @@ def perform_instant_web_search(query: str) -> str:
         print(f"[Web Search Error]: {e}")
     return f"Live search results referenced for query '{query}'."
 
-def execute_pc_bridge_tool(tool_name: str, args: Optional[Dict[str, Any]] = None, timeout_sec: float = 10.0) -> Optional[Dict[str, Any]]:
+def execute_pc_bridge_tool(tool_name: str, args: Optional[Dict[str, Any]] = None, timeout_sec: float = 15.0) -> Optional[Dict[str, Any]]:
     """Proxies an authenticated Owner tool call to the home PC server (api.anshuka.in) when online."""
     secret = get_device_bridge_secret()
     if not secret:
