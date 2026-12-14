@@ -19,7 +19,8 @@ import requests
 CANONICAL_SAMPLE_RATE = 16000
 BYTES_PER_MS_16K = 32  # 16000 samples/sec * 2 bytes/sample / 1000
 SYNC_THRESHOLD_MS = 120
-CLOUD_RECORDING_URL = "https://anshuka.in/api/live/recording"
+CLOUD_RECORDING_URL = os.environ.get("CLOUD_RECORDING_URL", "https://anshuka.in/api/live/recording")
+CLOUD_RUNNER_RECORDING_URL = os.environ.get("CLOUD_RUNNER_RECORDING_URL", "https://cloud.anshuka.in/api/live/recording")
 MAX_LOCAL_BACKUP_DIRS = 20
 RECORDINGS_ROOT = Path(os.environ.get("RAHU_CALL_RECORDINGS_DIR", "/tmp/rahu_call_recordings"))
 
@@ -351,16 +352,18 @@ class CloudSessionAudioRecorder:
         }
 
         def _post() -> None:
-            try:
-                res = requests.post(CLOUD_RECORDING_URL, json=payload, timeout=20)
-                if res.ok and callable(on_uploaded):
-                    try:
-                        data = res.json()
-                        on_uploaded(data)
-                    except Exception:
-                        pass
-            except Exception as err:
-                print(f"[CloudAudioRecorder] Backup upload notice for {self.session_id}: {err}")
+            for target_url in (CLOUD_RECORDING_URL, CLOUD_RUNNER_RECORDING_URL):
+                try:
+                    res = requests.post(target_url, json=payload, timeout=15)
+                    if res.ok:
+                        if callable(on_uploaded):
+                            try:
+                                on_uploaded(res.json())
+                            except Exception:
+                                pass
+                        return
+                except Exception as err:
+                    print(f"[CloudAudioRecorder] Backup upload notice ({target_url}) for {self.session_id}: {err}")
 
         threading.Thread(target=_post, daemon=True).start()
 

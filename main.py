@@ -607,7 +607,14 @@ Output STRICT JSON:
 }}"""
 
     url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={api_key}"
-    res = requests.post(url, json={"contents": [{"parts": [{"text": prompt}]}]}, timeout=15)
+    res = requests.post(
+        url,
+        json={
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseMimeType": "application/json"},
+        },
+        timeout=15,
+    )
     if res.status_code != 200:
         raise RuntimeError(f"Script generation failed: {res.text}")
     data = res.json()
@@ -616,7 +623,6 @@ Output STRICT JSON:
         text = text[7:-3].strip()
     elif text.startswith("```"):
         text = text[3:-3].strip()
-    
     parsed = json.loads(text)
     
     # Safe fallback if scenes array is missing
@@ -848,6 +854,214 @@ def serve_media(filename: str):
         return FileResponse(file_path, media_type="video/mp4")
     raise HTTPException(status_code=404, detail="File not found")
 
+
+def _safe_rec_dir(session_id: str) -> Optional[Path]:
+    clean = "".join(c for c in str(session_id or "") if c.isalnum() or c in "_-")
+    if not clean:
+        return None
+    base_dir = Path(os.environ.get("RAHU_CALL_RECORDINGS_DIR", "/tmp/rahu_call_recordings"))
+    d = base_dir / clean
+    return d if d.exists() else None
+
+
+def _collect_cloud_recordings(limit: int = 40) -> List[Dict[str, Any]]:
+    by_sid: Dict[str, Dict[str, Any]] = {}
+    base_dir = Path(os.environ.get("RAHU_CALL_RECORDINGS_DIR", "/tmp/rahu_call_recordings"))
+    if base_dir.exists():
+        for d in sorted(base_dir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
+            if not d.is_dir():
+                continue
+            sid = d.name
+            meta_file = d / "metadata.json"
+            meta: Dict[str, Any] = {}
+            if meta_file.exists():
+                try:
+                    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                except Exception:
+                    meta = {}
+            tracks = []
+            playback_urls: Dict[str, str] = {}
+            for t_name in ("combined", "ai", "client", "user", "call_line"):
+                wav = d / f"{t_name}.wav"
+                if wav.exists() and wav.stat().st_size > 44:
+                    tracks.append(t_name)
+                    playback_urls[t_name] = f"https://cloud.anshuka.in/api/telephony/recording/audio?sessionId={sid}&track={t_name}"
+            if tracks:
+                by_sid[sid] = {
+                    "id": sid,
+                    "sessionId": sid,
+                    "callerNumber": meta.get("callerNumber") or "Unknown",
+                    "personaMode": meta.get("personaMode") or "cloud_runner",
+                    "durationSeconds": int(meta.get("durationSeconds") or 0),
+                    "hasAudio": True,
+                    "tracksAvailable": tracks,
+                    "playbackUrls": playback_urls,
+                    "transcripts": meta.get("transcripts") or [],
+                    "createdAt": datetime.fromtimestamp(d.stat().st_mtime, tz=timezone.utc).isoformat(),
+                    "source": "cloud_runner",
+                }
+    for rec in bridge_manager.recent_server_recordings:
+        sid = str(rec.get("sessionId") or "")
+        if sid and sid not in by_sid:
+            tracks = rec.get("tracksAvailable") or ["combined"]
+            pb = {t: f"https://cloud.anshuka.in/api/telephony/recording/audio?sessionId={sid}&track={t}" for t in tracks}
+            by_sid[sid] = {
+                "id": sid,
+                "sessionId": sid,
+                "callerNumber": rec.get("callerNumber") or "Unknown",
+                "durationSeconds": 0,
+                "hasAudio": True,
+                "tracksAvailable": tracks,
+                "playbackUrls": pb,
+                "transcripts": [],
+                "createdAt": datetime.fromtimestamp(int(rec.get("createdAtMs") or 0) / 1000.0, tz=timezone.utc).isoformat(),
+                "source": "cloud_bridge",
+            }
+    return list(by_sid.values())[:limit]
+
+
+@app.post("/api/live/recording")
+async def upload_live_recording(request: Request):
+    """Stores call WAV tracks cleanly on Cloud Runner so playback works 24/7 even when PC is offline."""
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid recording JSON payload")
+    sid = "".join(c for c in str(body.get("sessionId") or "") if c.isalnum() or c in "_-")
+    if not sid:
+        sid = f"rec_{int(time.time() * 1000)}"
+    base_dir = Path(os.environ.get("RAHU_CALL_RECORDINGS_DIR", "/tmp/rahu_call_recordings")) / sid
+    base_dir.mkdir(parents=True, exist_ok=True)
+    field_map = {
+        "combined": "combinedAudioBase64",
+        "ai": "aiAudioBase64",
+        "client": "clientAudioBase64",
+        "user": "userAudioBase64",
+        "call_line": "callLineAudioBase64",
+    }
+    tracks_available: List[str] = []
+    playback_urls: Dict[str, str] = {}
+    for t_name, field in field_map.items():
+        b64_val = body.get(field)
+        if isinstance(b64_val, str) and len(b64_val) > 60:
+            try:
+                raw_bytes = base64.b64decode(b64_val)
+                if len(raw_bytes) > 44:
+                    (base_dir / f"{t_name}.wav").write_bytes(raw_bytes)
+                    tracks_available.append(t_name)
+                    playback_urls[t_name] = f"https://cloud.anshuka.in/api/telephony/recording/audio?sessionId={sid}&track={t_name}"
+            except Exception:
+                pass
+    meta = {
+        "sessionId": sid,
+        "callerNumber": body.get("callerNumber") or body.get("customerId") or "Unknown",
+        "personaMode": body.get("sourceMode") or "device_upload",
+        "durationSeconds": int(body.get("durationSeconds") or 0),
+        "tracksAvailable": tracks_available,
+        "transcripts": body.get("transcripts") or [],
+    }
+    try:
+        (base_dir / "metadata.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+    bridge_manager.attach_server_recording(
+        session_id=sid,
+        caller_number=str(meta["callerNumber"]),
+        tracks_available=tracks_available or ["combined"],
+        playback_urls=playback_urls,
+    )
+    return {
+        "success": True,
+        "sessionId": sid,
+        "tracksAvailable": tracks_available,
+        "playbackUrls": playback_urls,
+    }
+
+
+@app.get("/api/telephony/recordings")
+@app.get("/api/live/recordings")
+async def list_telephony_recordings(limit: int = 50):
+    local_recs = _collect_cloud_recordings(limit=min(100, max(1, limit)))
+    merged: Dict[str, Dict[str, Any]] = {r["sessionId"]: r for r in local_recs}
+    try:
+        pc_res = await asyncio.to_thread(
+            requests.get,
+            f"https://api.anshuka.in/api/telephony/recordings?limit={limit}",
+            timeout=3.0,
+        )
+        if pc_res.ok:
+            for rec in (pc_res.json().get("recordings") or []):
+                sid = str(rec.get("sessionId") or "")
+                if sid and sid not in merged:
+                    merged[sid] = rec
+    except Exception:
+        pass
+    out = sorted(merged.values(), key=lambda x: str(x.get("createdAt") or ""), reverse=True)[:limit]
+    return {"success": True, "count": len(out), "recordings": out}
+
+
+@app.get("/api/telephony/recording/audio")
+@app.get("/api/live/recording/audio")
+async def stream_telephony_recording_audio(sessionId: str, track: str = "combined"):
+    clean_sid = "".join(c for c in str(sessionId or "") if c.isalnum() or c in "_-")
+    clean_track = "".join(c for c in str(track or "combined") if c.isalnum() or c == "_") or "combined"
+    if not clean_sid:
+        raise HTTPException(status_code=400, detail="sessionId required")
+    rec_dir = _safe_rec_dir(clean_sid)
+    if rec_dir:
+        wav_path = rec_dir / f"{clean_track}.wav"
+        if not wav_path.exists():
+            wav_path = rec_dir / "combined.wav"
+        if wav_path.exists():
+            return FileResponse(str(wav_path), media_type="audio/wav")
+
+    for upstream_base in ("https://api.anshuka.in/api/telephony/recording/audio", "https://anshuka.in/api/live/recording/audio"):
+        try:
+            url = f"{upstream_base}?sessionId={clean_sid}&track={clean_track}"
+            r = await asyncio.to_thread(requests.get, url, timeout=8)
+            if r.ok and r.content:
+                return Response(content=r.content, media_type=r.headers.get("content-type") or "audio/wav")
+        except Exception:
+            pass
+    raise HTTPException(status_code=404, detail="Recording audio not found")
+
+
+@app.get("/api/communication/calls")
+async def get_communication_calls():
+    snap = bridge_manager.get_status_snapshot()
+    active_calls = []
+    for dev in snap.get("devices", []):
+        ac = dev.get("activeCall")
+        if isinstance(ac, dict):
+            active_calls.append({
+                "callId": f"{dev.get('deviceId')}_{ac.get('startedAt', 0)}",
+                "calleeId": ac.get("caller") or "Unknown",
+                "state": "ACTIVE",
+                "metadata": {
+                    "clientName": f"{ac.get('caller', 'Caller')} ({', '.join(dev.get('carriers') or ['SIM'])})",
+                    "clientPhone": ac.get("caller") or "Cellular SIM",
+                    "deviceId": dev.get("deviceId"),
+                },
+            })
+    return {
+        "success": True,
+        "calls": active_calls,
+        "attendedCalls": bridge_manager.recent_call_logs[:30],
+    }
+
+
+@app.get("/api/mobile/calls")
+async def get_mobile_attended_calls(limit: int = 30):
+    logs = list(bridge_manager.recent_call_logs[:min(80, max(1, limit))])
+    recs = _collect_cloud_recordings(limit=limit)
+    return {
+        "success": True,
+        "count": len(logs),
+        "attendedCalls": logs,
+        "recordings": recs,
+        "scheduledCallbacks": bridge_manager.scheduled_callbacks[:15],
+    }
+
 @app.get("/api/etherbroadcast/status")
 def get_status():
     return {
@@ -958,26 +1172,35 @@ def execute_broadcast_pipeline(req: TriggerRequest):
         if not os.path.exists(ticker_font):
             ticker_font = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 
-        filter_complex_str = (
-            f"[0:v]fps=25[bg];"
-            f"[1:a]showfreqs=s=530x100:mode=bar:ascale=log:fscale=log:colors=0x38bdf8|0x10b981|0xf59e0b[spec];"
-            f"[1:a]showwaves=s=530x100:mode=p2p:scale=sqrt:draw=full:colors=0x38bdf8|0x06b6d4:rate=25[waves];"
-            f"[bg][spec]overlay=105:550[v1];"
-            f"[v1][waves]overlay=665:550[v2];"
-            f"[v2]drawbox=x=80:y='70+mod(t*120, 340)':w=1120:h=2:color=0x38bdf8@0.4:t=fill[v3];"
-            f"[v3]drawbox=x=1170:y=85:w=14:h=14:color=0x10b981@0.8:t=2[v4];"
-            f"[v4]subtitles='{ass_path}':fontsdir='{fonts_dir}'[v5];"
-            f"[v5]drawtext=fontfile='{ticker_font}':text='● LIVE ON-AIR':fontsize=12:fontcolor=0xef4444:enable='lt(mod(t,1),0.65)':x={WIDTH_LANDSCAPE-220}:y=16[v6];"
-            f"[v6]drawtext=fontfile='{ticker_font}':text='⚡ AMAN TECH SOLUTIONS • REAL-TIME DEV CHRONICLES • 100% BUILDING IN PUBLIC • anshuka.in':fontsize=12:fontcolor=0x94a3b8:x='w-t*115':y={HEIGHT_LANDSCAPE-26}[outv]"
-        )
+        is_low_ram = _get_container_memory_limit_mb() <= 768
+        if is_low_ram:
+            # Low-memory FFmpeg profile for 512MiB containers: skip dual heavy spectrum filters
+            filter_complex_str = (
+                f"[0:v]fps=15,scale=854:480[v1];"
+                f"[v1]subtitles='{ass_path}':fontsdir='{fonts_dir}'[outv]"
+            )
+            max_mux = "64"
+            preset_val = "ultrafast"
+        else:
+            filter_complex_str = (
+                f"[0:v]fps=25[bg];"
+                f"[1:a]showfreqs=s=530x100:mode=bar:ascale=log:fscale=log:colors=0x38bdf8|0x10b981|0xf59e0b[spec];"
+                f"[1:a]showwaves=s=530x100:mode=p2p:scale=sqrt:draw=full:colors=0x38bdf8|0x06b6d4:rate=25[waves];"
+                f"[bg][spec]overlay=105:550[v1];"
+                f"[v1][waves]overlay=665:550[v2];"
+                f"[v2]drawbox=x=80:y='70+mod(t*120, 340)':w=1120:h=2:color=0x38bdf8@0.4:t=fill[v3];"
+                f"[v3]drawbox=x=1170:y=85:w=14:h=14:color=0x10b981@0.8:t=2[v4];"
+                f"[v4]subtitles='{ass_path}':fontsdir='{fonts_dir}'[v5];"
+                f"[v5]drawtext=fontfile='{ticker_font}':text='● LIVE ON-AIR':fontsize=12:fontcolor=0xef4444:enable='lt(mod(t,1),0.65)':x={WIDTH_LANDSCAPE-220}:y=16[v6];"
+                f"[v6]drawtext=fontfile='{ticker_font}':text='⚡ AMAN TECH SOLUTIONS • REAL-TIME DEV CHRONICLES • 100% BUILDING IN PUBLIC • anshuka.in':fontsize=12:fontcolor=0x94a3b8:x='w-t*115':y={HEIGHT_LANDSCAPE-26}[outv]"
+            )
+            max_mux = "128"
+            preset_val = "veryfast"
 
-        # Memory-Hardened FFmpeg Execution within 512MB RAM constraints:
-        # -threads 1 (prevents multi-thread lookahead buffer multiplication in libx264)
-        # -x264-params sync-lookahead=0:rc-lookahead=10:b-adapt=0 (clamps frame lookahead from 300MB to ~30MB)
-        # -max_muxing_queue_size 128 (bounds unencoded audio/video buffers)
         ffmpeg_cmd = [
             "ffmpeg", "-y",
             "-threads", "1",
+            "-filter_threads", "1",
             "-f", "concat",
             "-safe", "0",
             "-i", concat_txt,
@@ -986,12 +1209,12 @@ def execute_broadcast_pipeline(req: TriggerRequest):
             "-map", "[outv]",
             "-map", "1:a",
             "-c:v", "libx264",
-            "-preset", "veryfast",
+            "-preset", preset_val,
             "-tune", "stillimage",
-            "-x264-params", "sync-lookahead=0:rc-lookahead=10:b-adapt=0",
+            "-x264-params", "sync-lookahead=0:rc-lookahead=5:b-adapt=0",
             "-c:a", "aac",
-            "-b:a", "128k",
-            "-max_muxing_queue_size", "128",
+            "-b:a", "96k" if is_low_ram else "128k",
+            "-max_muxing_queue_size", max_mux,
             "-pix_fmt", "yuv420p",
             "-shortest",
             mp4_path
@@ -1146,14 +1369,36 @@ def execute_broadcast_pipeline(req: TriggerRequest):
         except RuntimeError:
             pass
 
+def _get_container_memory_limit_mb() -> int:
+    for p in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            raw = Path(p).read_text().strip()
+            if raw.isdigit():
+                val = int(raw)
+                if 0 < val < 10 ** 12:
+                    return max(128, val // (1024 * 1024))
+        except Exception:
+            pass
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                kb = int(line.split()[1])
+                return max(128, kb // 1024)
+    except Exception:
+        pass
+    return 512
+
+
 @app.post("/api/etherbroadcast/trigger")
-def trigger_broadcast(req: TriggerRequest):
-    return execute_broadcast_pipeline(req)
+async def trigger_broadcast(req: TriggerRequest):
+    return await asyncio.to_thread(execute_broadcast_pipeline, req)
+
 
 @app.post("/api/dev-story/trigger")
-def trigger_dev_story(req: TriggerRequest):
+async def trigger_dev_story(req: TriggerRequest):
     req.storyType = "dev_journey"
-    return execute_broadcast_pipeline(req)
+    return await asyncio.to_thread(execute_broadcast_pipeline, req)
+
 
 @app.get("/api/dev-story/status")
 def get_dev_story_status():
@@ -1165,6 +1410,19 @@ def get_dev_story_status():
         "latest": dev_stories[0] if dev_stories else None,
         "history": dev_stories
     }
+
+
+def _delegate_broadcast_to_pc_or_skip(topic: str, story_type: str) -> None:
+    try:
+        r = requests.post(
+            "https://api.anshuka.in/api/etherbroadcast/trigger",
+            json={"customTopic": topic, "storyType": story_type, "platforms": ["youtube", "facebook", "instagram"]},
+            timeout=6,
+        )
+        print(f"[Autonomous Dev Scheduler] Delegated {story_type} to PC (HTTP {r.status_code})")
+    except Exception as err:
+        print(f"[Autonomous Dev Scheduler] Protected 512MiB container from in-process OOM; PC delegate skipped ({err})")
+
 
 async def autonomous_scheduler_loop():
     last_genesis_date = None
@@ -1178,32 +1436,91 @@ async def autonomous_scheduler_loop():
 
             now_utc = datetime.now(timezone.utc)
             today_str = now_utc.strftime("%Y-%m-%d")
+            mem_limit_mb = _get_container_memory_limit_mb()
+            force_cloud_video = os.environ.get("FORCE_CLOUD_VIDEO_SCHEDULER", "false").lower() in ("true", "1", "yes")
+            can_render_locally = force_cloud_video or mem_limit_mb >= 1024
 
             # Slot 1: Genesis Archive (07:30 UTC = 13:00 IST)
             genesis_hour = int(os.environ.get("GENESIS_SCHEDULER_HOUR_UTC", "7"))
-            if now_utc.hour == genesis_hour and last_genesis_date != today_str:
+            genesis_flag = Path(f"/tmp/dev_sched_genesis_{today_str}.done")
+            if now_utc.hour == genesis_hour and last_genesis_date != today_str and not genesis_flag.exists():
                 last_genesis_date = today_str
-                print(f"[Autonomous Dev Scheduler] Executing daily Genesis Archive broadcast for {today_str}...")
-                req = TriggerRequest(
-                    customTopic="नींव से निर्माण तक: द एवोल्यूशन सीरीज (The Genesis Archive)",
-                    storyType="genesis_archive",
-                    platforms=["youtube", "facebook", "instagram"]
-                )
-                execute_broadcast_pipeline(req)
+                genesis_flag.write_text(today_str)
+                topic = "नींव से निर्माण तक: द एवोल्यूशन सीरीज (The Genesis Archive)"
+                if can_render_locally:
+                    print(f"[Autonomous Dev Scheduler] Executing daily Genesis Archive broadcast for {today_str}...")
+                    await asyncio.to_thread(
+                        execute_broadcast_pipeline,
+                        TriggerRequest(customTopic=topic, storyType="genesis_archive", platforms=["youtube", "facebook", "instagram"]),
+                    )
+                else:
+                    await asyncio.to_thread(_delegate_broadcast_to_pc_or_skip, topic, "genesis_archive")
 
             # Slot 2: Daily Build Log (16:00 UTC = 21:30 IST)
             daily_hour = int(os.environ.get("DAILY_SCHEDULER_HOUR_UTC", "16"))
-            if now_utc.hour == daily_hour and last_daily_date != today_str:
+            daily_flag = Path(f"/tmp/dev_sched_daily_{today_str}.done")
+            if now_utc.hour == daily_hour and last_daily_date != today_str and not daily_flag.exists():
                 last_daily_date = today_str
-                print(f"[Autonomous Dev Scheduler] Executing nightly Daily Build Log broadcast for {today_str}...")
-                req = TriggerRequest(
-                    customTopic="आज का फ्रंटलाइन विमर्श: दैनिक निर्माण लॉग (Daily Build Log)",
-                    storyType="daily_log",
-                    platforms=["youtube", "facebook", "instagram"]
-                )
-                execute_broadcast_pipeline(req)
+                daily_flag.write_text(today_str)
+                topic = "आज का फ्रंटलाइन विमर्श: दैनिक निर्माण लॉग (Daily Build Log)"
+                if can_render_locally:
+                    print(f"[Autonomous Dev Scheduler] Executing nightly Daily Build Log broadcast for {today_str}...")
+                    await asyncio.to_thread(
+                        execute_broadcast_pipeline,
+                        TriggerRequest(customTopic=topic, storyType="daily_log", platforms=["youtube", "facebook", "instagram"]),
+                    )
+                else:
+                    await asyncio.to_thread(_delegate_broadcast_to_pc_or_skip, topic, "daily_log")
         except Exception as e:
             print(f"[Autonomous Dev Scheduler Error]: {e}")
+
+
+async def scheduled_callbacks_loop():
+    """Fires timer-deferred owner callbacks reliably even after a voice WebSocket closes."""
+    while True:
+        try:
+            await asyncio.sleep(15)
+            now_ms = int(time.time() * 1000)
+            changed = False
+            for cb in list(bridge_manager.scheduled_callbacks):
+                if cb.get("status") != "SCHEDULED":
+                    continue
+                if int(cb.get("triggerAtMs") or 0) <= now_ms:
+                    cb["status"] = "DISPATCHED"
+                    cb["dispatchedAtMs"] = now_ms
+                    changed = True
+                    topic = str(cb.get("topic") or "शेड्यूल्ड अपडेट")
+                    target_phone = str(cb.get("targetPhone") or "").strip()
+                    if cb.get("mode") == "cellular_sim" and target_phone:
+                        try:
+                            await bridge_manager.send_command(
+                                "DIAL_CALL",
+                                {
+                                    "phoneNumber": target_phone,
+                                    "goal": f"अमन जी को यह शेड्यूल्ड अपडेट बताएं: {topic}",
+                                    "contactName": "Aman Kumar",
+                                },
+                                cb.get("deviceId") or None,
+                            )
+                        except Exception as dial_err:
+                            print(f"[ScheduledCallbacks] Cellular dial fallback to app ring: {dial_err}")
+                            await bridge_manager.broadcast_mobile_event({
+                                "type": "incoming_call",
+                                "callerName": "Rahu Callback",
+                                "reason": topic,
+                                "urgent": True,
+                            })
+                    else:
+                        await bridge_manager.broadcast_mobile_event({
+                            "type": "incoming_call",
+                            "callerName": "Rahu Scheduled Update",
+                            "reason": topic,
+                            "urgent": True,
+                        })
+            if changed:
+                bridge_manager._save_persisted_state()
+        except Exception as e:
+            print(f"[ScheduledCallbacks Loop Notice]: {e}")
 
 ACTIVE_CALL_SCHEDULES = {}
 
@@ -1366,6 +1683,8 @@ _LIVE_TOOL_META = {
     "send_whatsapp_reply": ("whatsapp", "WhatsApp", "PC Bridge Inbox", "WhatsApp जवाब भेज रहा है..."),
     "get_facebook_updates": ("facebook", "Facebook • Page", "Meta Graph 24/7", "Facebook पेज पोस्ट, कमेंट्स और DM चेक कर रहा है..."),
     "reply_facebook_comment": ("facebook", "Facebook • Page", "Meta Graph 24/7", "Facebook कमेंट पर जवाब भेज रहा है..."),
+    "get_rooted_call_summaries": ("telephony", "Calls & Recordings", "Rooted SIMs", "रूटेड SIM कॉल्स की समरी और रिकॉर्डिंग देख रहा है..."),
+    "call_owner_phone": ("telephony", "SIM Dialer", "Rooted SIM", "रूटेड SIM से आपके दूसरे नंबर पर कॉल कर रहा है..."),
     "web_search": ("web", "Web Search", "Live Web", "वेब पर लाइव जानकारी खोज रहा है..."),
     "send_sms": ("telephony", "Calls & SMS", "SIM Bridge", "मोबाइल SMS भेज रहा है..."),
     "schedule_recall": ("telephony", "Calls & SMS", "Scheduler", "चेक-इन कॉल शेड्यूल कर रहा है..."),
@@ -1688,29 +2007,55 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 in_call_header += f"\nSpecific Call Objective / Context:\n{initial_prompt}\n"
             system_instruction = in_call_header + "\n" + system_instruction
         elif is_owner:
+            recent_web = [
+                f"- [{ev.get('eventKind', ev.get('type', 'alert'))}] {ev.get('title', '')}: {ev.get('summary', '')}"
+                for ev in bridge_manager.truth_events[:4]
+                if isinstance(ev, dict)
+            ]
+            recent_calls = [
+                f"- Caller {c.get('caller', 'Unknown')} ({', '.join(c.get('carriers') or ['SIM'])}, {c.get('durationSeconds', 0)}s): {c.get('summary', '')}"
+                for c in bridge_manager.recent_call_logs[:3]
+                if isinstance(c, dict)
+            ]
+            ctx_notes = ""
+            if recent_web:
+                ctx_notes += "\nRecent Website/Realtime Events:\n" + "\n".join(recent_web)
+            if recent_calls:
+                ctx_notes += "\nRecent Rooted SIM Attended Calls:\n" + "\n".join(recent_calls)
             system_instruction += (
-                "\n- Owner Communication, Unsubscribe & Follow-Up Triage Tools (ALWAYS use these when Aman asks about Mail/Gmail, WhatsApp, or Facebook):\n"
+                "\n- Owner Communication, Unsubscribe, Rooted SIM Call Summaries & Callback Scheduling Tools:\n"
                 "  * Email / Gmail follow-ups: call 'get_gmail_messages' (and 'read_gmail_message' / 'send_gmail_message'). NEVER claim you lack mail access without calling 'get_gmail_messages' first.\n"
-                "  * Ignore or Unsubscribe unwanted emails: if Aman says to ignore specific senders/emails during follow-ups or unsubscribe from unwanted newsletters/marketing emails, call 'manage_gmail_ignore_rules' (action='add') and/or 'unsubscribe_gmail_sender'. Note honestly: one-click unsubscribe + persistent follow-up ignore works immediately; moving messages to Gmail Trash needs 'gmail.modify' scope if not granted yet (tell Aman truthfully what the tool result returns).\n"
-                "  * WhatsApp messages & replies: call 'get_whatsapp_messages' (and 'send_whatsapp_reply'). NEVER claim you lack WhatsApp access without calling 'get_whatsapp_messages' first.\n"
-                "  * Facebook Page posts, comments & Messenger DMs: call 'get_facebook_updates' (and 'reply_facebook_comment'). NEVER claim you lack Facebook access without calling 'get_facebook_updates' first.\n"
+                "  * Ignore or Unsubscribe unwanted emails: call 'manage_gmail_ignore_rules' (action='add') and/or 'unsubscribe_gmail_sender'.\n"
+                "  * WhatsApp messages & replies: call 'get_whatsapp_messages' (and 'send_whatsapp_reply').\n"
+                "  * Facebook Page updates: call 'get_facebook_updates' (and 'reply_facebook_comment').\n"
+                "  * Rooted SIM Call Summaries & Voice Recordings (Jio or ANY rooted SIM): call 'get_rooted_call_summaries' whenever Aman asks what calls Rahu attended or asks for call summaries/recordings.\n"
+                "  * Scheduled Callbacks / Timers (1 hour, 2 hours, etc.) & Calling Aman's Secondary Number: call 'schedule_recall' (supports delivery_mode='in_app' or 'cellular_sim' + target_phone) OR 'call_owner_phone' for an immediate SIM call to Aman's alternate number."
+                + ctx_notes
             )
 
         live_tools = [
             types.FunctionDeclaration(
                 name="schedule_recall",
-                description="Schedules an automated AI check-in call back to Master Aman Kumar after a specified minutes interval.",
+                description="Schedules a deferred AI callback or rooted-SIM phone call to Master Aman Kumar after any requested timer/delay (e.g. 60, 120, or 180 minutes).",
                 behavior="NON_BLOCKING",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
                         "interval_minutes": {
                             "type": "INTEGER",
-                            "description": "Number of minutes from now to initiate the check-in call (e.g. 2 for 2 minutes, 60 for 1 hour)"
+                            "description": "Delay in minutes before calling Aman (e.g. 60 for 1 hour, 120 for 2 hours, 180 for 3 hours)"
                         },
                         "reason": {
                             "type": "STRING",
-                            "description": "The briefing topic or reason for the call"
+                            "description": "What update/summary to tell Aman when the callback triggers"
+                        },
+                        "delivery_mode": {
+                            "type": "STRING",
+                            "description": "'in_app' (ring Rahu Owner app, default) or 'cellular_sim' (dial Aman's secondary phone via active rooted SIM)"
+                        },
+                        "target_phone": {
+                            "type": "STRING",
+                            "description": "Secondary phone number to dial when delivery_mode='cellular_sim'"
                         },
                         "is_recurring": {
                             "type": "BOOLEAN",
@@ -1936,6 +2281,30 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                         }
                     }
                 ),
+                types.FunctionDeclaration(
+                    name="get_rooted_call_summaries",
+                    description="Returns recent calls attended across Jio and all connected rooted SIM devices with caller numbers, duration, summary, and voice recording availability.",
+                    behavior="NON_BLOCKING",
+                    parameters={
+                        "type": "OBJECT",
+                        "properties": {
+                            "limit": {"type": "INTEGER", "description": "Max calls to return (default: 10)"}
+                        }
+                    }
+                ),
+                types.FunctionDeclaration(
+                    name="call_owner_phone",
+                    description="Immediately places an outbound call from the active rooted SIM (e.g. Jio) to Aman's secondary phone number to brief him verbally.",
+                    behavior="NON_BLOCKING",
+                    parameters={
+                        "type": "OBJECT",
+                        "properties": {
+                            "target_phone": {"type": "STRING", "description": "Aman's secondary phone number to dial"},
+                            "reason": {"type": "STRING", "description": "Update/briefing topic to convey on the call"}
+                        },
+                        "required": ["target_phone"]
+                    }
+                ),
             ])
 
         tools = [
@@ -2057,36 +2426,75 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                         if c_name == "schedule_recall":
                                             interval = int(c_args.get("interval_minutes", 60))
                                             reason = str(c_args.get("reason", "अमन जी का चेक-इन"))
+                                            delivery_mode = str(c_args.get("delivery_mode", "in_app")).strip().lower()
+                                            target_phone = str(c_args.get("target_phone", "")).strip()
                                             is_rec = bool(c_args.get("is_recurring", False))
-                                            trigger_at = int(time.time() * 1000) + interval * 60 * 1000
+                                            cb_entry = bridge_manager.add_scheduled_callback(
+                                                delay_minutes=interval,
+                                                topic=reason,
+                                                mode=delivery_mode,
+                                                target_phone=target_phone,
+                                            )
+                                            trigger_at = int(cb_entry["triggerAtMs"])
                                             item = {
                                                 "intervalMinutes": interval,
                                                 "reason": reason,
                                                 "isRecurring": is_rec,
                                                 "triggerAt": trigger_at,
+                                                "deliveryMode": cb_entry["mode"],
+                                                "targetPhone": target_phone,
                                                 "status": "ACTIVE"
                                             }
                                             ACTIVE_CALL_SCHEDULES[websocket] = item
                                             await websocket.send_text(json.dumps({"type": "schedule_alarm", **item}))
                                             tool_payload = {
                                                 "status": "SCHEDULED",
+                                                "callback_id": cb_entry["id"],
                                                 "interval_minutes": interval,
+                                                "delivery_mode": cb_entry["mode"],
+                                                "target_phone": target_phone,
                                                 "reason": reason,
-                                                "message": f"Successfully scheduled check-in call for {interval} minutes from now."
+                                                "message": f"Scheduled {cb_entry['mode']} callback in {interval} minute(s): {reason}"
                                             }
                                         elif c_name == "get_active_schedules":
-                                            item = ACTIVE_CALL_SCHEDULES.get(websocket)
-                                            sched_list = [item] if item else []
+                                            sched_list = [c for c in bridge_manager.scheduled_callbacks if c.get("status") == "SCHEDULED"]
                                             tool_payload = {
                                                 "active_schedules": sched_list,
                                                 "count": len(sched_list),
                                                 "has_active_schedule": len(sched_list) > 0,
-                                                "message": f"{len(sched_list)} active call schedule(s)."
+                                                "message": f"{len(sched_list)} active callback schedule(s)."
                                             }
                                         elif c_name == "cancel_recall":
                                             ACTIVE_CALL_SCHEDULES.pop(websocket, None)
+                                            cancelled_cnt = bridge_manager.cancel_scheduled_callbacks()
                                             await websocket.send_text(json.dumps({"type": "cancel_alarm"}))
-                                            tool_payload = {"status": "CANCELLED", "message": "All active scheduled calls cancelled."}
+                                            tool_payload = {"status": "CANCELLED", "cancelledCount": cancelled_cnt, "message": "All active scheduled callbacks cancelled."}
+                                        elif c_name == "get_rooted_call_summaries" and is_owner:
+                                            lim = int(c_args.get("limit", 10))
+                                            calls = bridge_manager.recent_call_logs[:max(1, min(30, lim))]
+                                            tool_payload = {
+                                                "success": True,
+                                                "count": len(calls),
+                                                "calls": calls,
+                                                "message": f"{len(calls)} रूटेड SIM कॉल रिकॉर्ड मिले।" if calls else "अभी तक कोई नई कॉल रिकॉर्ड नहीं है।"
+                                            }
+                                        elif c_name == "call_owner_phone" and is_owner:
+                                            t_phone = str(c_args.get("target_phone", "")).strip()
+                                            reason = str(c_args.get("reason", "जरूरी अपडेट")).strip()
+                                            if not t_phone:
+                                                tool_payload = {"success": False, "error": "target_phone आवश्यक है।"}
+                                            else:
+                                                dial_res = await bridge_manager.send_command(
+                                                    "DIAL_CALL",
+                                                    {"phoneNumber": t_phone, "goal": f"अमन जी को यह अपडेट बताएं: {reason}", "contactName": "Aman Kumar"},
+                                                )
+                                                tool_payload = {
+                                                    "success": True,
+                                                    "target_phone": t_phone,
+                                                    "reason": reason,
+                                                    "result": dial_res,
+                                                    "message": f"रूटेड SIM से {t_phone} पर कॉल डायल की जा रही है।"
+                                                }
                                         elif c_name == "transfer_to_master":
                                             nonlocal ai_muted_handover
                                             ai_muted_handover = True
@@ -2407,6 +2815,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
 @app.on_event("startup")
 async def startup_event():
     asyncio.create_task(autonomous_scheduler_loop())
+    asyncio.create_task(scheduled_callbacks_loop())
 
 if __name__ == "__main__":
     import uvicorn

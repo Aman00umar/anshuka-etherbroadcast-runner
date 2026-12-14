@@ -97,6 +97,94 @@ class CloudDeviceBridgeManager:
         self.recent_call_logs: List[Dict[str, Any]] = []
         self.recent_server_recordings: List[Dict[str, Any]] = []
         self.truth_events: List[Dict[str, Any]] = []
+        self.scheduled_callbacks: List[Dict[str, Any]] = []
+        self._state_file = "/tmp/rahu_cloud_bridge_state.json"
+        self._load_persisted_state()
+
+    def _load_persisted_state(self) -> None:
+        try:
+            if not os.path.exists(self._state_file):
+                return
+            with open(self._state_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                self.recent_call_logs = list(data.get("recent_call_logs") or [])[:MAX_CALL_LOGS]
+                self.recent_server_recordings = list(data.get("recent_server_recordings") or [])[:30]
+                self.scheduled_callbacks = list(data.get("scheduled_callbacks") or [])[:30]
+                self.truth_events = list(data.get("truth_events") or [])[:MAX_TRUTH_EVENTS]
+        except Exception as err:
+            print(f"[CloudBridge] State load notice: {err}")
+
+    def _save_persisted_state(self) -> None:
+        try:
+            payload = {
+                "recent_call_logs": self.recent_call_logs[:MAX_CALL_LOGS],
+                "recent_server_recordings": self.recent_server_recordings[:30],
+                "scheduled_callbacks": self.scheduled_callbacks[:30],
+                "truth_events": self.truth_events[:MAX_TRUTH_EVENTS],
+            }
+            with open(self._state_file, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+        except Exception as err:
+            print(f"[CloudBridge] State save notice: {err}")
+
+    def add_scheduled_callback(
+        self,
+        delay_minutes: int,
+        topic: str,
+        mode: str = "in_app",
+        target_phone: str = "",
+        device_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        now_ms = int(time.time() * 1000)
+        trigger_at_ms = now_ms + max(1, int(delay_minutes)) * 60 * 1000
+        item = {
+            "id": f"cb_{now_ms}_{secrets.token_hex(3)}",
+            "delayMinutes": max(1, int(delay_minutes)),
+            "triggerAtMs": trigger_at_ms,
+            "topic": topic or "वेबसाइट / सिस्टम अपडेट",
+            "mode": "cellular_sim" if mode == "cellular_sim" or bool(target_phone.strip()) else "in_app",
+            "targetPhone": target_phone.strip(),
+            "deviceId": device_id or "",
+            "status": "SCHEDULED",
+            "createdAtMs": now_ms,
+        }
+        self.scheduled_callbacks.insert(0, item)
+        del self.scheduled_callbacks[30:]
+        self._save_persisted_state()
+        return item
+
+    def cancel_scheduled_callbacks(self) -> int:
+        active = [c for c in self.scheduled_callbacks if c.get("status") == "SCHEDULED"]
+        for c in active:
+            c["status"] = "CANCELLED"
+        self._save_persisted_state()
+        return len(active)
+
+    async def broadcast_mobile_event(self, payload: Dict[str, Any]) -> int:
+        """Broadcasts real-time website/alert/callback events across ALL connected mobile & rooted device sockets."""
+        delivered = 0
+        raw = json.dumps(payload)
+        for ws in list(self.mobile_events_sockets):
+            try:
+                await ws.send_text(raw)
+                delivered += 1
+            except Exception:
+                self.mobile_events_sockets.discard(ws)
+        for ws in list(self.standby_live_sockets):
+            try:
+                await ws.send_text(raw)
+                delivered += 1
+            except Exception:
+                self.standby_live_sockets.discard(ws)
+        dev_envelope = json.dumps({"type": "mobile_event", "event": payload})
+        for dev_id, ws in list(self.device_sockets.items()):
+            try:
+                await ws.send_text(dev_envelope)
+                delivered += 1
+            except Exception:
+                self.device_sockets.pop(dev_id, None)
+        return delivered
 
     def get_primary_device_id(self) -> Optional[str]:
         for dev_id, ws in list(self.device_sockets.items()):
@@ -365,18 +453,21 @@ class CloudDeviceBridgeManager:
         tracks_summary = ", ".join(tracks)
         audio_tracks: Dict[str, Any] = {}
         for t_name in tracks:
-            u = (playback_urls or {}).get(t_name) or f"https://anshuka.in/api/live/recording/audio?sessionId={rec_sid}&track={t_name}"
+            cloud_u = f"https://cloud.anshuka.in/api/telephony/recording/audio?sessionId={rec_sid}&track={t_name}"
+            u = (playback_urls or {}).get(t_name) or cloud_u
             if isinstance(u, str) and u.startswith("/"):
-                u = f"https://anshuka.in{u}"
+                u = f"https://cloud.anshuka.in{u}"
             audio_tracks[f"remote_{t_name}"] = u
             if t_name == "combined":
-                audio_tracks["remoteCombinedUrl"] = u
+                audio_tracks["remoteCombinedUrl"] = cloud_u
 
         digits = "".join(ch for ch in str(caller_number or "") if ch.isdigit())[-10:]
         now_ms = int(time.time() * 1000)
         entry = {
             "sessionId": rec_sid,
             "phoneSuffix": digits,
+            "callerNumber": caller_number or "Unknown",
+            "tracksAvailable": tracks,
             "audioTracks": audio_tracks,
             "tracksSummary": tracks_summary,
             "createdAtMs": now_ms,
@@ -385,6 +476,7 @@ class CloudDeviceBridgeManager:
         self.recent_server_recordings.insert(0, entry)
         del self.recent_server_recordings[30:]
 
+        matched_any = False
         for c in self.recent_call_logs:
             if c.get("recordingSessionId") and c.get("recordingSessionId") != rec_sid:
                 continue
@@ -396,9 +488,37 @@ class CloudDeviceBridgeManager:
             if tracks_summary:
                 c["tracksSummary"] = tracks_summary
             self._persist_call_record(c, prepend=False)
+            matched_any = True
             break
+        if not matched_any:
+            self._save_persisted_state()
+
+    @staticmethod
+    def _build_call_summary(turns: List[Dict[str, Any]], caller: str, duration_sec: int) -> str:
+        if not turns:
+            return f"कॉलर {caller} • अवधि {duration_sec}s (राहु AI कॉल लॉग)"
+        snippets = []
+        for t in turns[-4:]:
+            if isinstance(t, dict) and str(t.get("text") or "").strip():
+                who = "कॉलर" if str(t.get("speaker") or "").lower() in ("caller", "client", "user") else "राहु"
+                snippets.append(f"{who}: {str(t.get('text')).strip()[:70]}")
+        return " | ".join(snippets) if snippets else f"कॉलर {caller} • अवधि {duration_sec}s"
 
     def _persist_call_record(self, record: Dict[str, Any], prepend: bool = True) -> None:
+        dev_id = str(record.get("deviceId") or "")
+        dev_state = self.device_states.get(dev_id) or {}
+        if dev_state:
+            record.setdefault("deviceModel", dev_state.get("model") or "Rooted Android")
+            record.setdefault("carriers", dev_state.get("carriers") or [])
+            record.setdefault("isRooted", bool(dev_state.get("isRooted")))
+            if dev_state.get("simSlots"):
+                record.setdefault("simSlots", dev_state.get("simSlots"))
+        if not record.get("summary"):
+            record["summary"] = self._build_call_summary(
+                record.get("transcript") or [],
+                str(record.get("caller") or "Unknown"),
+                int(record.get("durationSeconds") or 0),
+            )
         if not record.get("recordingSessionId"):
             c_digits = "".join(ch for ch in str(record.get("caller") or "") if ch.isdigit())[-10:]
             now_ms = int(time.time() * 1000)
@@ -415,6 +535,7 @@ class CloudDeviceBridgeManager:
         if prepend:
             self.recent_call_logs.insert(0, record)
             del self.recent_call_logs[MAX_CALL_LOGS:]
+        self._save_persisted_state()
 
         def _sync_worker() -> None:
             try:
@@ -890,7 +1011,14 @@ async def mobile_ingest_event(request: Request):
     }
     bridge_manager.truth_events.insert(0, item)
     del bridge_manager.truth_events[MAX_TRUTH_EVENTS:]
-    return {"success": True, "eventId": item["id"], "storedCount": len(bridge_manager.truth_events)}
+    bridge_manager._save_persisted_state()
+    delivered = await bridge_manager.broadcast_mobile_event(item)
+    return {
+        "success": True,
+        "eventId": item["id"],
+        "deliveredClients": delivered,
+        "storedCount": len(bridge_manager.truth_events),
+    }
 
 
 @mobile_router.get("/status")
