@@ -1054,11 +1054,27 @@ async def get_communication_calls():
 @app.get("/api/mobile/calls")
 async def get_mobile_attended_calls(limit: int = 30):
     logs = list(bridge_manager.recent_call_logs[:min(80, max(1, limit))])
-    recs = _collect_cloud_recordings(limit=limit)
+    seen_ids = {str(c.get("id") or "") for c in logs}
+    try:
+        pc_tx = await asyncio.to_thread(
+            requests.get,
+            "https://api.anshuka.in/api/telephony/transcripts",
+            timeout=3.0,
+        )
+        if pc_tx.ok:
+            for c in (pc_tx.json().get("transcripts") or []):
+                cid = str(c.get("id") or "")
+                if cid and cid not in seen_ids:
+                    logs.append(c)
+                    seen_ids.add(cid)
+    except Exception:
+        pass
+    rec_res = await list_telephony_recordings(limit=limit)
+    recs = rec_res.get("recordings") or []
     return {
         "success": True,
         "count": len(logs),
-        "attendedCalls": logs,
+        "attendedCalls": logs[:limit],
         "recordings": recs,
         "scheduledCallbacks": bridge_manager.scheduled_callbacks[:15],
     }
