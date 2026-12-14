@@ -1356,6 +1356,205 @@ def fetch_facebook_direct_updates(limit: int = 5) -> Dict[str, Any]:
     }
 
 
+_LIVE_TOOL_META = {
+    "get_gmail_messages": ("gmail", "Gmail • Email", "PC Bridge Vault", "Gmail इनबॉक्स और फॉलो-अप्स चेक कर रहा है..."),
+    "read_gmail_message": ("gmail", "Gmail • Email", "PC Bridge Vault", "ईमेल का पूरा संदेश पढ़ रहा है..."),
+    "send_gmail_message": ("gmail", "Gmail • Email", "PC Bridge Vault", "Gmail से ईमेल भेज रहा है..."),
+    "manage_gmail_ignore_rules": ("gmail", "Gmail • Triage", "PC Bridge Vault", "ईमेल इग्नोर नियम अपडेट कर रहा है..."),
+    "unsubscribe_gmail_sender": ("gmail", "Gmail • Unsubscribe", "PC Bridge Vault", "ईमेल अनसब्सक्राइब और इग्नोर कर रहा है..."),
+    "get_whatsapp_messages": ("whatsapp", "WhatsApp", "PC Bridge Inbox", "WhatsApp चैट्स और फॉलो-अप्स चेक कर रहा है..."),
+    "send_whatsapp_reply": ("whatsapp", "WhatsApp", "PC Bridge Inbox", "WhatsApp जवाब भेज रहा है..."),
+    "get_facebook_updates": ("facebook", "Facebook • Page", "Meta Graph 24/7", "Facebook पेज पोस्ट, कमेंट्स और DM चेक कर रहा है..."),
+    "reply_facebook_comment": ("facebook", "Facebook • Page", "Meta Graph 24/7", "Facebook कमेंट पर जवाब भेज रहा है..."),
+    "web_search": ("web", "Web Search", "Live Web", "वेब पर लाइव जानकारी खोज रहा है..."),
+    "send_sms": ("telephony", "Calls & SMS", "SIM Bridge", "मोबाइल SMS भेज रहा है..."),
+    "schedule_recall": ("telephony", "Calls & SMS", "Scheduler", "चेक-इन कॉल शेड्यूल कर रहा है..."),
+    "get_active_schedules": ("telephony", "Calls & SMS", "Scheduler", "एक्टिव कॉल शेड्यूल चेक कर रहा है..."),
+    "cancel_recall": ("telephony", "Calls & SMS", "Scheduler", "कॉल शेड्यूल रद्द कर रहा है..."),
+    "transfer_to_master": ("telephony", "Calls & SMS", "Call Control", "कॉल अमन जी को हैंडओवर कर रहा है..."),
+    "resume_ai": ("telephony", "Calls & SMS", "Call Control", "AI वॉइस कंट्रोल वापस ले रहा है..."),
+    "merge_conference_call": ("telephony", "Calls & SMS", "Conference", "कॉन्फ़्रेंस कॉल मर्ज कर रहा है..."),
+}
+
+
+def describe_live_tool(tool_name: str) -> Dict[str, str]:
+    integ, label, account_hint, running_label = _LIVE_TOOL_META.get(
+        tool_name,
+        ("system", tool_name, "Rahu Core", f"{tool_name} चला रहा है..."),
+    )
+    return {
+        "integration": integ,
+        "integrationLabel": label,
+        "accountHint": account_hint,
+        "runningLabel": running_label,
+    }
+
+
+def extract_structured_tool_payload(tool_name: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(payload, dict):
+        return {"success": True, "pcOffline": False, "summary": str(payload)[:160], "items": []}
+
+    pc_offline = bool(payload.get("pc_offline"))
+    error_text = str(payload.get("error") or "").strip()
+    success = (not pc_offline) and (payload.get("success") is not False) and (not error_text or payload.get("success") is True)
+    items: List[Dict[str, str]] = []
+    summary = ""
+
+    if pc_offline or (error_text and payload.get("success") is False):
+        summary = error_text or "प्रक्रिया पूरी नहीं हो सकी।"
+        items.append({"title": "स्थिति", "subtitle": summary[:140], "badge": "PC Offline" if pc_offline else "Error", "timestamp": ""})
+        return {"success": False, "pcOffline": pc_offline, "summary": summary, "items": items}
+
+    if tool_name == "get_gmail_messages":
+        msgs = payload.get("messages") or []
+        filtered = int(payload.get("filteredOutCount") or 0)
+        summary = f"{len(msgs)} ईमेल मिले" + (f" ({filtered} इग्नोर किए गए)" if filtered > 0 else "")
+        for m in msgs[:4]:
+            if isinstance(m, dict):
+                items.append({
+                    "title": str(m.get("subject") or "(No Subject)")[:75],
+                    "subtitle": str(m.get("from") or "")[:75],
+                    "badge": "Unsub" if m.get("hasUnsubscribe") else "Gmail",
+                    "timestamp": str(m.get("date") or "")[:24],
+                })
+    elif tool_name == "read_gmail_message":
+        summary = str(payload.get("subject") or "ईमेल पढ़ा गया")[:80]
+        items.append({
+            "title": str(payload.get("subject") or "(No Subject)")[:75],
+            "subtitle": str(payload.get("snippet") or payload.get("bodyText") or "")[:120],
+            "badge": "Email",
+            "timestamp": str(payload.get("date") or "")[:24],
+        })
+    elif tool_name == "unsubscribe_gmail_sender":
+        summary = str(payload.get("message") or "अनसब्सक्राइब/इग्नोर अपडेट हुआ")[:120]
+        items.append({
+            "title": str(payload.get("sender") or "Sender")[:70],
+            "subtitle": summary,
+            "badge": "Unsubscribed" if payload.get("unsubscribeExecuted") else "Ignored",
+            "timestamp": "",
+        })
+    elif tool_name == "manage_gmail_ignore_rules":
+        senders = payload.get("ignoredSenders") or []
+        domains = payload.get("ignoredDomains") or []
+        keywords = payload.get("ignoredKeywords") or []
+        summary = str(payload.get("message") or f"{len(senders)} सेंडर, {len(domains)} डोमेन इग्नोर")[:120]
+        for s in senders[:3]:
+            items.append({"title": str(s), "subtitle": "फ़ॉलो-अप्स में अनदेखा किया जाएगा", "badge": "Sender", "timestamp": ""})
+        for d in domains[:2]:
+            items.append({"title": f"@{d}", "subtitle": "डोमेन इग्नोर नियम सक्रिय", "badge": "Domain", "timestamp": ""})
+    elif tool_name == "get_whatsapp_messages":
+        msgs = payload.get("messages") or payload.get("recentMessages") or []
+        latest = payload.get("latestMessage")
+        total = payload.get("totalMessages") or len(msgs)
+        summary = f"WhatsApp पर {total} संदेश"
+        if isinstance(latest, dict):
+            items.append({
+                "title": str(latest.get("sender") or latest.get("phone") or "WhatsApp Contact")[:65],
+                "subtitle": str(latest.get("text") or latest.get("message") or latest.get("body") or "")[:120],
+                "badge": "Latest",
+                "timestamp": str(latest.get("timestamp") or latest.get("time") or "")[:24],
+            })
+        for m in msgs[:3]:
+            if isinstance(m, dict) and (not isinstance(latest, dict) or m.get("id") != latest.get("id")):
+                items.append({
+                    "title": str(m.get("sender") or m.get("from") or m.get("phone") or "Contact")[:65],
+                    "subtitle": str(m.get("text") or m.get("message") or m.get("body") or "")[:120],
+                    "badge": "WA",
+                    "timestamp": str(m.get("timestamp") or "")[:24],
+                })
+    elif tool_name == "get_facebook_updates":
+        p_cnt = int(payload.get("postsCount") or 0)
+        c_cnt = int(payload.get("commentsCount") or 0)
+        dm_cnt = int(payload.get("conversationsCount") or 0)
+        summary = f"Facebook: {p_cnt} पोस्ट, {c_cnt} कमेंट, {dm_cnt} DM"
+        for c in (payload.get("comments") or [])[:2]:
+            items.append({"title": f"Comment • {c.get('from', 'User')}", "subtitle": str(c.get("message") or "")[:110], "badge": "Comment", "timestamp": str(c.get("created_time") or "")[:16]})
+        for cv in (payload.get("conversations") or [])[:2]:
+            who = ", ".join(cv.get("participants") or []) or "Messenger"
+            last_m = (cv.get("messages") or [{}])[0].get("message") or ""
+            items.append({"title": f"DM • {who[:45]}", "subtitle": str(last_m)[:110], "badge": "DM", "timestamp": str(cv.get("updated_time") or "")[:16]})
+        if len(items) < 3:
+            for p in (payload.get("posts") or [])[:2]:
+                items.append({"title": "Page Post", "subtitle": str(p.get("message") or "")[:110], "badge": "Post", "timestamp": str(p.get("created_time") or "")[:16]})
+    else:
+        summary = str(payload.get("message") or payload.get("results") or payload.get("status") or "कार्रवाई पूर्ण हुई")[:120]
+
+    if not summary:
+        summary = "जाँच पूर्ण हुई"
+    return {"success": success, "pcOffline": pc_offline, "summary": summary, "items": items[:4]}
+
+
+def build_default_owner_integrations(pc_status: Optional[Dict[str, Any]] = None) -> List[Dict[str, str]]:
+    page_token_ok = bool((os.environ.get("META_PAGE_ACCESS_TOKEN") or "").strip())
+    pc_online = bool(pc_status and pc_status.get("pcOnline"))
+    gmail_accounts = (pc_status or {}).get("gmailAccounts") or []
+    gmail_acct = ", ".join(gmail_accounts[:2]) if gmail_accounts else "tejshah7530955637@gmail.com"
+    ignore_cnt = int((pc_status or {}).get("ignoreRulesCount") or 0)
+
+    return [
+        {
+            "id": "gmail",
+            "label": "Gmail • Email",
+            "accountId": gmail_acct,
+            "transportLabel": "PC Bridge" if pc_online else "PC Vault",
+            "state": "CONNECTED" if pc_online else ("PC_OFFLINE" if pc_status is not None else "CHECKING"),
+            "detail": (f"सक्रिय • {ignore_cnt} इग्नोर नियम" if pc_online else ("PC ऑफ़लाइन है" if pc_status is not None else "PC से जुड़ रहा है...")),
+        },
+        {
+            "id": "whatsapp",
+            "label": "WhatsApp",
+            "accountId": "+91 8527920720 • WABA",
+            "transportLabel": "PC Bridge" if pc_online else "PC Vault",
+            "state": "CONNECTED" if pc_online else ("PC_OFFLINE" if pc_status is not None else "CHECKING"),
+            "detail": "इनबॉक्स और रिप्लाई तैयार" if pc_online else ("PC ऑफ़लाइन है" if pc_status is not None else "स्टेटस चेक हो रहा है..."),
+        },
+        {
+            "id": "facebook",
+            "label": "Facebook",
+            "accountId": "Aman Kumar Live",
+            "transportLabel": "Meta Graph 24/7",
+            "state": "CONNECTED" if page_token_ok else ("CONNECTED" if pc_online else "ERROR"),
+            "detail": "24/7 पोस्ट, कमेंट्स व DM" if page_token_ok else "टोकन आवश्यक",
+        },
+        {
+            "id": "telephony",
+            "label": "Calls & SMS",
+            "accountId": "Jio • +91 7048993866",
+            "transportLabel": "SIM Bridge",
+            "state": "CONNECTED",
+            "detail": "24/7 लाइव कॉल व SMS",
+        },
+        {
+            "id": "web",
+            "label": "Web & Search",
+            "accountId": "Live Internet",
+            "transportLabel": "Cloud Direct",
+            "state": "CONNECTED",
+            "detail": "रियल-टाइम सर्च",
+        },
+    ]
+
+
+def fetch_pc_bridge_status_sync() -> Dict[str, Any]:
+    secret = get_device_bridge_secret()
+    bridge_base = (os.environ.get("PC_BRIDGE_BASE_URL") or "https://api.anshuka.in").rstrip("/")
+    if not secret:
+        return {"pcOnline": False}
+    try:
+        r = requests.get(
+            f"{bridge_base}/api/cloud-bridge/status",
+            headers={"x-device-bridge-secret": secret},
+            timeout=2.5,
+        )
+        if r.status_code == 200 and r.content:
+            data = r.json()
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {"pcOnline": False}
+
+
 @app.websocket("/api/live-agent")
 @app.websocket("/api/mobile/voice/session")
 async def gemini_live_voice_agent_ws(websocket: WebSocket):
@@ -1487,14 +1686,15 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 )
             if initial_prompt:
                 in_call_header += f"\nSpecific Call Objective / Context:\n{initial_prompt}\n"
-            if is_owner and not is_in_call:
-                system_instruction += (
-                    "\n- Owner Communication & Follow-Up Tools (ALWAYS use these when Aman asks about Mail/Gmail, WhatsApp, or Facebook):\n"
-                    "  * Email / Gmail follow-ups: call 'get_gmail_messages' (and 'read_gmail_message' / 'send_gmail_message'). NEVER claim you lack mail access without calling 'get_gmail_messages' first.\n"
-                    "  * WhatsApp messages & replies: call 'get_whatsapp_messages' (and 'send_whatsapp_reply'). NEVER claim you lack WhatsApp access without calling 'get_whatsapp_messages' first.\n"
-                    "  * Facebook Page posts, comments & Messenger DMs: call 'get_facebook_updates' (and 'reply_facebook_comment'). NEVER claim you lack Facebook access without calling 'get_facebook_updates' first.\n"
-                )
-            system_instruction = in_call_header + "\n" + system_instruction if is_in_call else system_instruction
+            system_instruction = in_call_header + "\n" + system_instruction
+        elif is_owner:
+            system_instruction += (
+                "\n- Owner Communication, Unsubscribe & Follow-Up Triage Tools (ALWAYS use these when Aman asks about Mail/Gmail, WhatsApp, or Facebook):\n"
+                "  * Email / Gmail follow-ups: call 'get_gmail_messages' (and 'read_gmail_message' / 'send_gmail_message'). NEVER claim you lack mail access without calling 'get_gmail_messages' first.\n"
+                "  * Ignore or Unsubscribe unwanted emails: if Aman says to ignore specific senders/emails during follow-ups or unsubscribe from unwanted newsletters/marketing emails, call 'manage_gmail_ignore_rules' (action='add') and/or 'unsubscribe_gmail_sender'. Note honestly: one-click unsubscribe + persistent follow-up ignore works immediately; moving messages to Gmail Trash needs 'gmail.modify' scope if not granted yet (tell Aman truthfully what the tool result returns).\n"
+                "  * WhatsApp messages & replies: call 'get_whatsapp_messages' (and 'send_whatsapp_reply'). NEVER claim you lack WhatsApp access without calling 'get_whatsapp_messages' first.\n"
+                "  * Facebook Page posts, comments & Messenger DMs: call 'get_facebook_updates' (and 'reply_facebook_comment'). NEVER claim you lack Facebook access without calling 'get_facebook_updates' first.\n"
+            )
 
         live_tools = [
             types.FunctionDeclaration(
@@ -1707,6 +1907,35 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                         "required": ["comment_id", "message"]
                     }
                 ),
+                types.FunctionDeclaration(
+                    name="manage_gmail_ignore_rules",
+                    description="Persistently ignores or un-ignores senders, domains, or keywords so unwanted newsletters or emails are excluded from future Gmail checks and follow-ups, or lists active ignore rules.",
+                    behavior="NON_BLOCKING",
+                    parameters={
+                        "type": "OBJECT",
+                        "properties": {
+                            "action": {"type": "STRING", "description": "'add', 'remove', or 'list'"},
+                            "sender": {"type": "STRING", "description": "Sender email address to ignore/un-ignore"},
+                            "domain": {"type": "STRING", "description": "Sender domain (e.g. promo.example.com)"},
+                            "keyword": {"type": "STRING", "description": "Keyword in subject/snippet to ignore"},
+                            "reason": {"type": "STRING", "description": "Optional note"}
+                        },
+                        "required": ["action"]
+                    }
+                ),
+                types.FunctionDeclaration(
+                    name="unsubscribe_gmail_sender",
+                    description="Unsubscribes from an unwanted sender using List-Unsubscribe headers when available and adds the sender to the persistent follow-up ignore list.",
+                    behavior="NON_BLOCKING",
+                    parameters={
+                        "type": "OBJECT",
+                        "properties": {
+                            "message_id": {"type": "STRING", "description": "Gmail messageId to unsubscribe from"},
+                            "sender": {"type": "STRING", "description": "Sender email or name to match latest email"},
+                            "also_ignore": {"type": "BOOLEAN", "description": "Add to persistent ignore list (default true)"}
+                        }
+                    }
+                ),
             ])
 
         tools = [
@@ -1752,6 +1981,23 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
             await websocket.send_text(json.dumps({"type": "session_established", "voiceName": voice_name, "personaMode": persona_mode}))
             await websocket.send_text(json.dumps({"type": "ready", "voiceName": voice_name, "personaMode": persona_mode}))
 
+            async def _push_live_integrations():
+                try:
+                    pc_status = await asyncio.to_thread(fetch_pc_bridge_status_sync)
+                    await websocket.send_text(json.dumps({
+                        "type": "integrations_snapshot",
+                        "integrations": build_default_owner_integrations(pc_status),
+                    }))
+                except Exception:
+                    pass
+
+            if is_owner and not is_in_call:
+                await websocket.send_text(json.dumps({
+                    "type": "integrations_snapshot",
+                    "integrations": build_default_owner_integrations(None),
+                }))
+                asyncio.create_task(_push_live_integrations())
+
             if persona_mode == "in_call_copilot":
                 # Co-pilot listens silently while Aman speaks directly to the caller
                 pass
@@ -1792,13 +2038,27 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                     for call in response.tool_call.function_calls:
                                         c_name = call.name
                                         c_args = call.args or {}
+                                        tool_start_ms = time.time() * 1000.0
+                                        tool_meta = describe_live_tool(c_name)
                                         print(f"[GeminiLive Tool Call] Executing {c_name} args={c_args}")
+                                        await websocket.send_text(json.dumps({
+                                            "type": "tool_call",
+                                            "callId": call.id,
+                                            "name": c_name,
+                                            "integration": tool_meta["integration"],
+                                            "integrationLabel": tool_meta["integrationLabel"],
+                                            "accountHint": tool_meta["accountHint"],
+                                            "runningLabel": tool_meta["runningLabel"],
+                                            "args": c_args,
+                                            "timestampMs": int(tool_start_ms),
+                                        }))
+
+                                        tool_payload: Dict[str, Any] = {}
                                         if c_name == "schedule_recall":
                                             interval = int(c_args.get("interval_minutes", 60))
                                             reason = str(c_args.get("reason", "अमन जी का चेक-इन"))
                                             is_rec = bool(c_args.get("is_recurring", False))
                                             trigger_at = int(time.time() * 1000) + interval * 60 * 1000
-
                                             item = {
                                                 "intervalMinutes": interval,
                                                 "reason": reason,
@@ -1807,86 +2067,45 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 "status": "ACTIVE"
                                             }
                                             ACTIVE_CALL_SCHEDULES[websocket] = item
-
-                                            # Send to mobile app so local AlarmManager is armed
-                                            await websocket.send_text(json.dumps({
-                                                "type": "schedule_alarm",
-                                                **item
-                                            }))
-
-                                            res = types.FunctionResponse(
-                                                id=call.id,
-                                                name=call.name,
-                                                response={
-                                                    "status": "SCHEDULED",
-                                                    "interval_minutes": interval,
-                                                    "reason": reason,
-                                                    "message": f"Successfully scheduled check-in call for {interval} minutes from now."
-                                                }
-                                            )
-                                            await session.send_tool_response(function_responses=[res])
-
+                                            await websocket.send_text(json.dumps({"type": "schedule_alarm", **item}))
+                                            tool_payload = {
+                                                "status": "SCHEDULED",
+                                                "interval_minutes": interval,
+                                                "reason": reason,
+                                                "message": f"Successfully scheduled check-in call for {interval} minutes from now."
+                                            }
                                         elif c_name == "get_active_schedules":
                                             item = ACTIVE_CALL_SCHEDULES.get(websocket)
                                             sched_list = [item] if item else []
-                                            res = types.FunctionResponse(
-                                                id=call.id,
-                                                name=call.name,
-                                                response={
-                                                    "active_schedules": sched_list,
-                                                    "count": len(sched_list),
-                                                    "has_active_schedule": len(sched_list) > 0
-                                                }
-                                            )
-                                            await session.send_tool_response(function_responses=[res])
-
+                                            tool_payload = {
+                                                "active_schedules": sched_list,
+                                                "count": len(sched_list),
+                                                "has_active_schedule": len(sched_list) > 0,
+                                                "message": f"{len(sched_list)} active call schedule(s)."
+                                            }
                                         elif c_name == "cancel_recall":
                                             ACTIVE_CALL_SCHEDULES.pop(websocket, None)
                                             await websocket.send_text(json.dumps({"type": "cancel_alarm"}))
-                                            res = types.FunctionResponse(
-                                                id=call.id,
-                                                name=call.name,
-                                                response={"status": "CANCELLED", "message": "All active scheduled calls cancelled."}
-                                            )
-                                            await session.send_tool_response(function_responses=[res])
-
+                                            tool_payload = {"status": "CANCELLED", "message": "All active scheduled calls cancelled."}
                                         elif c_name == "transfer_to_master":
                                             nonlocal ai_muted_handover
                                             ai_muted_handover = True
                                             reason = str(c_args.get("reason", "मैं बात करूँगा (हैंडओवर)"))
                                             print(f"[GeminiLive Handover] Initiating transfer to Master Aman. Reason: {reason}")
-                                            await websocket.send_text(json.dumps({
-                                                "type": "handover_to_master",
-                                                "reason": reason
-                                            }))
-                                            res = types.FunctionResponse(
-                                                id=call.id,
-                                                name=call.name,
-                                                response={
-                                                    "status": "HANDOVER_ACTIVE",
-                                                    "message": "Handover complete. Stay completely silent while Master Aman speaks until resume_ai is called."
-                                                }
-                                            )
-                                            await session.send_tool_response(function_responses=[res])
-
+                                            await websocket.send_text(json.dumps({"type": "handover_to_master", "reason": reason}))
+                                            tool_payload = {
+                                                "status": "HANDOVER_ACTIVE",
+                                                "message": "Handover complete. Stay completely silent while Master Aman speaks until resume_ai is called."
+                                            }
                                         elif c_name == "resume_ai":
                                             ai_muted_handover = False
                                             ctx = str(c_args.get("context", "सामान्य बातचीत"))
                                             print(f"[GeminiLive Handover] Resuming AI control. Context: {ctx}")
-                                            await websocket.send_text(json.dumps({
-                                                "type": "resume_ai",
-                                                "context": ctx
-                                            }))
-                                            res = types.FunctionResponse(
-                                                id=call.id,
-                                                name=call.name,
-                                                response={
-                                                    "status": "AI_RESUMED",
-                                                    "message": "AI voice successfully resumed. You are back in control of the conversation with caller."
-                                                }
-                                            )
-                                            await session.send_tool_response(function_responses=[res])
-
+                                            await websocket.send_text(json.dumps({"type": "resume_ai", "context": ctx}))
+                                            tool_payload = {
+                                                "status": "AI_RESUMED",
+                                                "message": "AI voice successfully resumed. You are back in control of the conversation with caller."
+                                            }
                                         elif c_name == "merge_conference_call":
                                             p_num = str(c_args.get("phone_number", "9311190888"))
                                             c_name_val = str(c_args.get("contact_name", "ISP वेंडर (अनमोल जी)"))
@@ -1898,120 +2117,117 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 "contactName": c_name_val,
                                                 "goal": goal
                                             }))
-                                            res = types.FunctionResponse(
-                                                id=call.id,
-                                                name=call.name,
-                                                response={
-                                                    "status": "MERGING",
-                                                    "message": f"Dialing {c_name_val} ({p_num}) and merging into 3-way conference. Master Aman remains on the line listening. Tell Master Aman: 'जी अमन जी, मैं अभी अनमोल जी को लाइन पर जोड़ रहा हूँ, कृपया बने रहें।'"
-                                                }
-                                            )
-                                            await session.send_tool_response(function_responses=[res])
-
+                                            tool_payload = {
+                                                "status": "MERGING",
+                                                "message": f"Dialing {c_name_val} ({p_num}) and merging into 3-way conference. Master Aman remains on the line listening. Tell Master Aman: 'जी अमन जी, मैं अभी अनमोल जी को लाइन पर जोड़ रहा हूँ, कृपया बने रहें।'"
+                                            }
                                         elif c_name == "web_search":
                                             q = str(c_args.get("query", ""))
                                             print(f"[GeminiLive Search] Performing live web search for: '{q}'")
-                                            search_results = perform_instant_web_search(q)
-                                            res = types.FunctionResponse(
-                                                id=call.id,
-                                                name=call.name,
-                                                response={
-                                                    "query": q,
-                                                    "results": search_results
-                                                }
-                                            )
-                                            await session.send_tool_response(function_responses=[res])
-
+                                            search_results = await asyncio.to_thread(perform_instant_web_search, q)
+                                            tool_payload = {"query": q, "results": search_results}
                                         elif c_name == "send_sms":
                                             p_num = str(c_args.get("phone_number", "")).strip()
                                             sms_msg = str(c_args.get("message", "")).strip()
                                             print(f"[GeminiLive SMS] Dispatching cellular SMS to '{p_num or 'current_caller'}': {sms_msg}")
-                                            await websocket.send_text(json.dumps({
-                                                "type": "send_sms",
-                                                "phoneNumber": p_num,
+                                            await websocket.send_text(json.dumps({"type": "send_sms", "phoneNumber": p_num, "message": sms_msg}))
+                                            tool_payload = {
+                                                "status": "SMS_DISPATCHED",
+                                                "phone_number": p_num or "current_caller",
                                                 "message": sms_msg
-                                            }))
-                                            res = types.FunctionResponse(
-                                                id=call.id,
-                                                name=call.name,
-                                                response={
-                                                    "status": "SMS_DISPATCHED",
-                                                    "phone_number": p_num or "current_caller",
-                                                    "message": sms_msg
-                                                }
-                                            )
-                                            await session.send_tool_response(function_responses=[res])
-
+                                            }
                                         elif c_name == "get_gmail_messages" and is_owner:
                                             q = str(c_args.get("query", "in:inbox")).strip() or "in:inbox"
                                             max_res = int(c_args.get("max_results", 8))
-                                            bridge_res = execute_pc_bridge_tool("getGmailMessages", {"query": q, "maxResults": max_res})
-                                            payload = bridge_res or {
+                                            bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "getGmailMessages", {"query": q, "maxResults": max_res})
+                                            tool_payload = bridge_res or {
                                                 "success": False,
                                                 "pc_offline": True,
                                                 "error": "होम PC अभी ऑफ़लाइन है इसलिए Gmail वॉल्ट उपलब्ध नहीं हो सका; PC ऑन होते ही Gmail एक्सेस सक्रिय हो जाता है।"
                                             }
-                                            await session.send_tool_response(function_responses=[types.FunctionResponse(id=call.id, name=call.name, response=payload)])
-
                                         elif c_name == "read_gmail_message" and is_owner:
                                             mid = str(c_args.get("message_id", "")).strip()
-                                            bridge_res = execute_pc_bridge_tool("readGmailMessage", {"messageId": mid})
-                                            payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC अभी ऑफ़लाइन है इसलिए Gmail संदेश पढ़ा नहीं जा सका।"}
-                                            await session.send_tool_response(function_responses=[types.FunctionResponse(id=call.id, name=call.name, response=payload)])
-
+                                            bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "readGmailMessage", {"messageId": mid})
+                                            tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC अभी ऑफ़लाइन है इसलिए Gmail संदेश पढ़ा नहीं जा सका।"}
                                         elif c_name == "send_gmail_message" and is_owner:
-                                            bridge_res = execute_pc_bridge_tool("sendGmailMessage", {
+                                            bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "sendGmailMessage", {
                                                 "to": str(c_args.get("to", "")),
                                                 "subject": str(c_args.get("subject", "")),
                                                 "bodyText": str(c_args.get("body_text", "")),
                                             })
-                                            payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC ऑफ़लाइन होने से Gmail डिस्पैच नहीं हो सका।"}
-                                            await session.send_tool_response(function_responses=[types.FunctionResponse(id=call.id, name=call.name, response=payload)])
-
+                                            tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC ऑफ़लाइन होने से Gmail डिस्पैच नहीं हो सका।"}
+                                        elif c_name == "manage_gmail_ignore_rules" and is_owner:
+                                            bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "manageGmailIgnoreRules", {
+                                                "action": str(c_args.get("action", "list")),
+                                                "sender": str(c_args.get("sender", "")),
+                                                "domain": str(c_args.get("domain", "")),
+                                                "keyword": str(c_args.get("keyword", "")),
+                                                "reason": str(c_args.get("reason", "")),
+                                            })
+                                            tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC ऑफ़लाइन होने से Gmail इग्नोर नियम अपडेट नहीं हो सके।"}
+                                        elif c_name == "unsubscribe_gmail_sender" and is_owner:
+                                            bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "unsubscribeGmailSender", {
+                                                "messageId": str(c_args.get("message_id", "")),
+                                                "sender": str(c_args.get("sender", "")),
+                                                "alsoIgnore": c_args.get("also_ignore", True),
+                                            })
+                                            tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC ऑफ़लाइन होने से अनसब्सक्राइब कार्रवाई नहीं हो सकी।"}
                                         elif c_name == "get_whatsapp_messages" and is_owner:
                                             lim = int(c_args.get("limit", 10))
-                                            bridge_res = execute_pc_bridge_tool("getLatestWhatsAppMessages", {"limit": lim})
-                                            payload = bridge_res or {
+                                            bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "getLatestWhatsAppMessages", {"limit": lim})
+                                            tool_payload = bridge_res or {
                                                 "success": False,
                                                 "pc_offline": True,
                                                 "error": "होम PC अभी ऑफ़लाइन है इसलिए WhatsApp इनबॉक्स उपलब्ध नहीं हो सका; PC ऑन होते ही WhatsApp चैट्स मिल जाएँगी।"
                                             }
-                                            await session.send_tool_response(function_responses=[types.FunctionResponse(id=call.id, name=call.name, response=payload)])
-
                                         elif c_name == "send_whatsapp_reply" and is_owner:
-                                            bridge_res = execute_pc_bridge_tool("sendWhatsAppReply", {
+                                            bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "sendWhatsAppReply", {
                                                 "phone": str(c_args.get("recipient_phone", "")),
                                                 "to": str(c_args.get("recipient_phone", "")),
                                                 "message": str(c_args.get("message", "")),
                                             })
-                                            payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC ऑफ़लाइन होने से WhatsApp संदेश नहीं भेजा जा सका।"}
-                                            await session.send_tool_response(function_responses=[types.FunctionResponse(id=call.id, name=call.name, response=payload)])
-
+                                            tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC ऑफ़लाइन होने से WhatsApp संदेश नहीं भेजा जा सका।"}
                                         elif c_name == "get_facebook_updates" and is_owner:
                                             lim = int(c_args.get("limit", 5))
-                                            fb_res = fetch_facebook_direct_updates(limit=lim)
-                                            await session.send_tool_response(function_responses=[types.FunctionResponse(id=call.id, name=call.name, response=fb_res)])
-
+                                            tool_payload = await asyncio.to_thread(fetch_facebook_direct_updates, lim)
                                         elif c_name == "reply_facebook_comment" and is_owner:
                                             cid = str(c_args.get("comment_id", "")).strip()
                                             msg_txt = str(c_args.get("message", "")).strip()
                                             page_token = (os.environ.get("META_PAGE_ACCESS_TOKEN") or "").strip()
-                                            payload: Dict[str, Any] = {"success": False, "error": "Missing comment_id, message, or token"}
+                                            tool_payload = {"success": False, "error": "Missing comment_id, message, or token"}
                                             if cid and msg_txt and page_token:
                                                 try:
-                                                    r = requests.post(
+                                                    r = await asyncio.to_thread(
+                                                        requests.post,
                                                         f"https://graph.facebook.com/v21.0/{cid}/comments",
                                                         data={"message": msg_txt, "access_token": page_token},
                                                         timeout=8,
                                                     )
-                                                    payload = {"success": r.ok, "statusCode": r.status_code, "data": r.json() if r.content else {}}
+                                                    tool_payload = {"success": r.ok, "statusCode": r.status_code, "data": r.json() if r.content else {}}
                                                 except Exception as fb_err:
-                                                    payload = {"success": False, "error": str(fb_err)}
+                                                    tool_payload = {"success": False, "error": str(fb_err)}
                                             else:
-                                                bridge_res = execute_pc_bridge_tool("replyToFacebookComment", {"commentId": cid, "message": msg_txt})
+                                                bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "replyToFacebookComment", {"commentId": cid, "message": msg_txt})
                                                 if bridge_res:
-                                                    payload = bridge_res
-                                            await session.send_tool_response(function_responses=[types.FunctionResponse(id=call.id, name=call.name, response=payload)])
+                                                    tool_payload = bridge_res
+
+                                        await session.send_tool_response(function_responses=[types.FunctionResponse(id=call.id, name=call.name, response=tool_payload)])
+                                        structured = extract_structured_tool_payload(c_name, tool_payload)
+                                        await websocket.send_text(json.dumps({
+                                            "type": "tool_response",
+                                            "callId": call.id,
+                                            "name": c_name,
+                                            "integration": tool_meta["integration"],
+                                            "integrationLabel": tool_meta["integrationLabel"],
+                                            "accountHint": tool_meta["accountHint"],
+                                            "success": structured["success"],
+                                            "pcOffline": structured["pcOffline"],
+                                            "summary": structured["summary"],
+                                            "items": structured["items"],
+                                            "result": tool_payload,
+                                            "latencyMs": int(time.time() * 1000.0 - tool_start_ms),
+                                            "timestampMs": int(time.time() * 1000),
+                                        }))
 
                                 if response.server_content:
                                     sc = response.server_content
