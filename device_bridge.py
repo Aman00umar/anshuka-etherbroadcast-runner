@@ -591,18 +591,6 @@ class CloudDeviceBridgeManager:
             self.pending_commands.pop(cmd_id, None)
             raise HTTPException(status_code=502, detail=str(err))
 
-    async def broadcast_mobile_event(self, payload: Dict[str, Any]) -> int:
-        delivered = 0
-        raw = json.dumps(payload)
-        for ws in list(self.mobile_events_sockets) + list(self.standby_live_sockets):
-            try:
-                await ws.send_text(raw)
-                delivered += 1
-            except Exception:
-                self.mobile_events_sockets.discard(ws)
-                self.standby_live_sockets.discard(ws)
-        return delivered
-
 
 bridge_manager = CloudDeviceBridgeManager()
 
