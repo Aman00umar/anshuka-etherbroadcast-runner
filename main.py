@@ -37,6 +37,7 @@ from audio_effects import build_mastered_broadcast_audio
 from audio_recorder import CloudSessionAudioRecorder
 from device_bridge import (
     bridge_manager,
+    get_device_bridge_secret,
     handle_device_adb_ws,
     handle_device_bridge_ws,
     handle_mobile_events_ws,
@@ -1236,6 +1237,125 @@ def perform_instant_web_search(query: str) -> str:
         print(f"[Web Search Error]: {e}")
     return f"Live search results referenced for query '{query}'."
 
+def execute_pc_bridge_tool(tool_name: str, args: Optional[Dict[str, Any]] = None, timeout_sec: float = 10.0) -> Optional[Dict[str, Any]]:
+    """Proxies an authenticated Owner tool call to the home PC server (api.anshuka.in) when online."""
+    secret = get_device_bridge_secret()
+    if not secret:
+        return None
+    bridge_base = (os.environ.get("PC_BRIDGE_BASE_URL") or "https://api.anshuka.in").rstrip("/")
+    try:
+        resp = requests.post(
+            f"{bridge_base}/api/cloud-bridge/execute-tool",
+            headers={
+                "Content-Type": "application/json",
+                "x-device-bridge-secret": secret,
+            },
+            json={"toolName": tool_name, "args": args or {}},
+            timeout=timeout_sec,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            if isinstance(data, dict) and data.get("success"):
+                res = data.get("result")
+                return res if isinstance(res, dict) else {"result": res, "success": True}
+    except Exception as err:
+        print(f"[CloudRunner Bridge] PC bridge unavailable for {tool_name}: {err}")
+    return None
+
+
+def fetch_facebook_direct_updates(limit: int = 5) -> Dict[str, Any]:
+    """Fetches Facebook Page posts, comments, and Messenger conversations 24/7 directly via Graph API."""
+    page_token = (os.environ.get("META_PAGE_ACCESS_TOKEN") or "").strip()
+    page_id = (os.environ.get("FACEBOOK_PAGE_ID") or "984918738043473").strip()
+    if not page_token:
+        pc_dm = execute_pc_bridge_tool("getFacebookPageDirectMessages", {"pageId": page_id})
+        pc_comments = execute_pc_bridge_tool("getLatestFacebookComments", {"pageId": page_id})
+        if pc_dm or pc_comments:
+            return {"success": True, "source": "pc_bridge", "conversations": pc_dm, "comments": pc_comments}
+        return {"success": False, "error": "META_PAGE_ACCESS_TOKEN not configured on Cloud Runner."}
+
+    safe_limit = max(1, min(10, int(limit or 5)))
+    posts_summary: List[Dict[str, Any]] = []
+    comments_summary: List[Dict[str, Any]] = []
+    convos_summary: List[Dict[str, Any]] = []
+    errors: List[str] = []
+
+    try:
+        r_posts = requests.get(
+            f"https://graph.facebook.com/v21.0/{page_id}/posts",
+            params={
+                "fields": "id,message,created_time,comments.limit(5){id,from,message,created_time}",
+                "limit": safe_limit,
+                "access_token": page_token,
+            },
+            timeout=8,
+        )
+        if r_posts.ok:
+            for p in (r_posts.json().get("data") or []):
+                posts_summary.append({
+                    "id": p.get("id"),
+                    "message": (p.get("message") or "")[:180],
+                    "created_time": p.get("created_time"),
+                })
+                for c in ((p.get("comments") or {}).get("data") or []):
+                    comments_summary.append({
+                        "commentId": c.get("id"),
+                        "postId": p.get("id"),
+                        "from": (c.get("from") or {}).get("name") or "User",
+                        "message": c.get("message") or "",
+                        "created_time": c.get("created_time"),
+                    })
+        else:
+            errors.append(f"posts HTTP {r_posts.status_code}")
+    except Exception as err:
+        errors.append(f"posts error: {err}")
+
+    try:
+        r_convos = requests.get(
+            f"https://graph.facebook.com/v21.0/{page_id}/conversations",
+            params={
+                "fields": "id,updated_time,participants,messages.limit(5){id,from,message,created_time}",
+                "limit": safe_limit,
+                "access_token": page_token,
+            },
+            timeout=8,
+        )
+        if r_convos.ok:
+            for conv in (r_convos.json().get("data") or []):
+                participants = [pt.get("name") for pt in ((conv.get("participants") or {}).get("data") or []) if pt.get("name")]
+                msgs = [
+                    {
+                        "from": (m.get("from") or {}).get("name") or "User",
+                        "message": (m.get("message") or "")[:200],
+                        "created_time": m.get("created_time"),
+                    }
+                    for m in ((conv.get("messages") or {}).get("data") or [])
+                ]
+                convos_summary.append({
+                    "id": conv.get("id"),
+                    "updated_time": conv.get("updated_time"),
+                    "participants": participants,
+                    "recentMessages": msgs,
+                })
+        else:
+            errors.append(f"conversations HTTP {r_convos.status_code}")
+    except Exception as err:
+        errors.append(f"conversations error: {err}")
+
+    return {
+        "success": bool(posts_summary or convos_summary or comments_summary or not errors),
+        "source": "meta_graph_cloud_24x7",
+        "pageId": page_id,
+        "postsCount": len(posts_summary),
+        "commentsCount": len(comments_summary),
+        "conversationsCount": len(convos_summary),
+        "posts": posts_summary,
+        "comments": comments_summary,
+        "conversations": convos_summary,
+        "errors": errors,
+    }
+
+
 @app.websocket("/api/live-agent")
 @app.websocket("/api/mobile/voice/session")
 async def gemini_live_voice_agent_ws(websocket: WebSocket):
@@ -1367,7 +1487,14 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 )
             if initial_prompt:
                 in_call_header += f"\nSpecific Call Objective / Context:\n{initial_prompt}\n"
-            system_instruction = in_call_header + "\n" + system_instruction
+            if is_owner and not is_in_call:
+                system_instruction += (
+                    "\n- Owner Communication & Follow-Up Tools (ALWAYS use these when Aman asks about Mail/Gmail, WhatsApp, or Facebook):\n"
+                    "  * Email / Gmail follow-ups: call 'get_gmail_messages' (and 'read_gmail_message' / 'send_gmail_message'). NEVER claim you lack mail access without calling 'get_gmail_messages' first.\n"
+                    "  * WhatsApp messages & replies: call 'get_whatsapp_messages' (and 'send_whatsapp_reply'). NEVER claim you lack WhatsApp access without calling 'get_whatsapp_messages' first.\n"
+                    "  * Facebook Page posts, comments & Messenger DMs: call 'get_facebook_updates' (and 'reply_facebook_comment'). NEVER claim you lack Facebook access without calling 'get_facebook_updates' first.\n"
+                )
+            system_instruction = in_call_header + "\n" + system_instruction if is_in_call else system_instruction
 
         live_tools = [
             types.FunctionDeclaration(
@@ -1491,6 +1618,96 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 }
             )
         ]
+
+        if is_owner and not is_in_call:
+            live_tools.extend([
+                types.FunctionDeclaration(
+                    name="get_gmail_messages",
+                    description="Fetches recent emails and follow-up threads from Master Aman's Gmail inbox (supports Gmail search queries like 'in:inbox', 'is:unread', or sender/subject keywords).",
+                    behavior="NON_BLOCKING",
+                    parameters={
+                        "type": "OBJECT",
+                        "properties": {
+                            "query": {"type": "STRING", "description": "Gmail search query (default: 'in:inbox')"},
+                            "max_results": {"type": "INTEGER", "description": "Number of emails to fetch (default: 8)"}
+                        }
+                    }
+                ),
+                types.FunctionDeclaration(
+                    name="read_gmail_message",
+                    description="Reads the full body text of a specific Gmail email by messageId.",
+                    behavior="NON_BLOCKING",
+                    parameters={
+                        "type": "OBJECT",
+                        "properties": {
+                            "message_id": {"type": "STRING", "description": "Gmail message ID"}
+                        },
+                        "required": ["message_id"]
+                    }
+                ),
+                types.FunctionDeclaration(
+                    name="send_gmail_message",
+                    description="Sends an email via Master Aman's authorized Gmail sender.",
+                    behavior="NON_BLOCKING",
+                    parameters={
+                        "type": "OBJECT",
+                        "properties": {
+                            "to": {"type": "STRING", "description": "Recipient email address"},
+                            "subject": {"type": "STRING", "description": "Email subject"},
+                            "body_text": {"type": "STRING", "description": "Email body text"}
+                        },
+                        "required": ["to", "subject", "body_text"]
+                    }
+                ),
+                types.FunctionDeclaration(
+                    name="get_whatsapp_messages",
+                    description="Retrieves recent WhatsApp messages, client chats, and follow-ups from Master Aman's WhatsApp inbox.",
+                    behavior="NON_BLOCKING",
+                    parameters={
+                        "type": "OBJECT",
+                        "properties": {
+                            "limit": {"type": "INTEGER", "description": "Max messages to return (default: 10)"}
+                        }
+                    }
+                ),
+                types.FunctionDeclaration(
+                    name="send_whatsapp_reply",
+                    description="Sends a WhatsApp reply message to a phone number or contact.",
+                    behavior="NON_BLOCKING",
+                    parameters={
+                        "type": "OBJECT",
+                        "properties": {
+                            "recipient_phone": {"type": "STRING", "description": "Recipient WhatsApp phone number"},
+                            "message": {"type": "STRING", "description": "Message text to send"}
+                        },
+                        "required": ["recipient_phone", "message"]
+                    }
+                ),
+                types.FunctionDeclaration(
+                    name="get_facebook_updates",
+                    description="Fetches recent Facebook Page posts, comments, and Facebook Messenger DMs for Master Aman's Page (works 24/7 via Meta Graph API).",
+                    behavior="NON_BLOCKING",
+                    parameters={
+                        "type": "OBJECT",
+                        "properties": {
+                            "limit": {"type": "INTEGER", "description": "Max items per category (default: 5)"}
+                        }
+                    }
+                ),
+                types.FunctionDeclaration(
+                    name="reply_facebook_comment",
+                    description="Replies to a Facebook Page post comment by commentId.",
+                    behavior="NON_BLOCKING",
+                    parameters={
+                        "type": "OBJECT",
+                        "properties": {
+                            "comment_id": {"type": "STRING", "description": "Facebook comment ID"},
+                            "message": {"type": "STRING", "description": "Reply text"}
+                        },
+                        "required": ["comment_id", "message"]
+                    }
+                ),
+            ])
 
         tools = [
             {"function_declarations": [t.model_dump(exclude_none=True) for t in live_tools]}
@@ -1725,6 +1942,77 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                             )
                                             await session.send_tool_response(function_responses=[res])
 
+                                        elif c_name == "get_gmail_messages" and is_owner:
+                                            q = str(c_args.get("query", "in:inbox")).strip() or "in:inbox"
+                                            max_res = int(c_args.get("max_results", 8))
+                                            bridge_res = execute_pc_bridge_tool("getGmailMessages", {"query": q, "maxResults": max_res})
+                                            payload = bridge_res or {
+                                                "success": False,
+                                                "pc_offline": True,
+                                                "error": "होम PC अभी ऑफ़लाइन है इसलिए Gmail वॉल्ट उपलब्ध नहीं हो सका; PC ऑन होते ही Gmail एक्सेस सक्रिय हो जाता है।"
+                                            }
+                                            await session.send_tool_response(function_responses=[types.FunctionResponse(id=call.id, name=call.name, response=payload)])
+
+                                        elif c_name == "read_gmail_message" and is_owner:
+                                            mid = str(c_args.get("message_id", "")).strip()
+                                            bridge_res = execute_pc_bridge_tool("readGmailMessage", {"messageId": mid})
+                                            payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC अभी ऑफ़लाइन है इसलिए Gmail संदेश पढ़ा नहीं जा सका।"}
+                                            await session.send_tool_response(function_responses=[types.FunctionResponse(id=call.id, name=call.name, response=payload)])
+
+                                        elif c_name == "send_gmail_message" and is_owner:
+                                            bridge_res = execute_pc_bridge_tool("sendGmailMessage", {
+                                                "to": str(c_args.get("to", "")),
+                                                "subject": str(c_args.get("subject", "")),
+                                                "bodyText": str(c_args.get("body_text", "")),
+                                            })
+                                            payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC ऑफ़लाइन होने से Gmail डिस्पैच नहीं हो सका।"}
+                                            await session.send_tool_response(function_responses=[types.FunctionResponse(id=call.id, name=call.name, response=payload)])
+
+                                        elif c_name == "get_whatsapp_messages" and is_owner:
+                                            lim = int(c_args.get("limit", 10))
+                                            bridge_res = execute_pc_bridge_tool("getLatestWhatsAppMessages", {"limit": lim})
+                                            payload = bridge_res or {
+                                                "success": False,
+                                                "pc_offline": True,
+                                                "error": "होम PC अभी ऑफ़लाइन है इसलिए WhatsApp इनबॉक्स उपलब्ध नहीं हो सका; PC ऑन होते ही WhatsApp चैट्स मिल जाएँगी।"
+                                            }
+                                            await session.send_tool_response(function_responses=[types.FunctionResponse(id=call.id, name=call.name, response=payload)])
+
+                                        elif c_name == "send_whatsapp_reply" and is_owner:
+                                            bridge_res = execute_pc_bridge_tool("sendWhatsAppReply", {
+                                                "phone": str(c_args.get("recipient_phone", "")),
+                                                "to": str(c_args.get("recipient_phone", "")),
+                                                "message": str(c_args.get("message", "")),
+                                            })
+                                            payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC ऑफ़लाइन होने से WhatsApp संदेश नहीं भेजा जा सका।"}
+                                            await session.send_tool_response(function_responses=[types.FunctionResponse(id=call.id, name=call.name, response=payload)])
+
+                                        elif c_name == "get_facebook_updates" and is_owner:
+                                            lim = int(c_args.get("limit", 5))
+                                            fb_res = fetch_facebook_direct_updates(limit=lim)
+                                            await session.send_tool_response(function_responses=[types.FunctionResponse(id=call.id, name=call.name, response=fb_res)])
+
+                                        elif c_name == "reply_facebook_comment" and is_owner:
+                                            cid = str(c_args.get("comment_id", "")).strip()
+                                            msg_txt = str(c_args.get("message", "")).strip()
+                                            page_token = (os.environ.get("META_PAGE_ACCESS_TOKEN") or "").strip()
+                                            payload: Dict[str, Any] = {"success": False, "error": "Missing comment_id, message, or token"}
+                                            if cid and msg_txt and page_token:
+                                                try:
+                                                    r = requests.post(
+                                                        f"https://graph.facebook.com/v21.0/{cid}/comments",
+                                                        data={"message": msg_txt, "access_token": page_token},
+                                                        timeout=8,
+                                                    )
+                                                    payload = {"success": r.ok, "statusCode": r.status_code, "data": r.json() if r.content else {}}
+                                                except Exception as fb_err:
+                                                    payload = {"success": False, "error": str(fb_err)}
+                                            else:
+                                                bridge_res = execute_pc_bridge_tool("replyToFacebookComment", {"commentId": cid, "message": msg_txt})
+                                                if bridge_res:
+                                                    payload = bridge_res
+                                            await session.send_tool_response(function_responses=[types.FunctionResponse(id=call.id, name=call.name, response=payload)])
+
                                 if response.server_content:
                                     sc = response.server_content
                                     if sc.interrupted:
@@ -1882,7 +2170,21 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
     finally:
         if session_recorder is not None:
             try:
-                session_recorder.finalize(upload_if_needed=(is_in_call and not client_has_local_recorder))
+                rec_meta = session_recorder.finalize(
+                    upload_if_needed=is_in_call,
+                    on_uploaded=lambda info: bridge_manager.attach_server_recording(
+                        session_id=str(info.get("sessionId") or recording_session_id),
+                        caller_number=caller_number,
+                        tracks_available=info.get("tracksAvailable"),
+                        playback_urls=info.get("playbackUrls"),
+                    ),
+                )
+                if rec_meta and is_in_call:
+                    bridge_manager.attach_server_recording(
+                        session_id=str(rec_meta.get("sessionId") or recording_session_id),
+                        caller_number=caller_number,
+                        tracks_available=rec_meta.get("tracksAvailable"),
+                    )
             except Exception as rec_fin_err:
                 print(f"[CloudAudioRecorder] Finalize warning: {rec_fin_err}")
 

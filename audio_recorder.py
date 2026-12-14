@@ -232,7 +232,11 @@ class CloudSessionAudioRecorder:
         else:
             self.transcripts.append({"speaker": speaker, "text": clean, "timestamp": now_ms})
 
-    def finalize(self, upload_if_needed: bool = True) -> Optional[Dict[str, Any]]:
+    def finalize(
+        self,
+        upload_if_needed: bool = True,
+        on_uploaded: Optional[Any] = None,
+    ) -> Optional[Dict[str, Any]]:
         if self._finalized:
             return None
         self._finalized = True
@@ -269,12 +273,25 @@ class CloudSessionAudioRecorder:
             except Exception:
                 pass
 
+        tracks_available = []
+        if has_combined:
+            tracks_available.append("combined")
+        if has_ai:
+            tracks_available.append("ai")
+        if has_client:
+            tracks_available.append("client")
+        if has_user:
+            tracks_available.append("user")
+        if has_call_line:
+            tracks_available.append("call_line")
+
         meta = {
             "sessionId": self.session_id,
             "callerNumber": self.caller_number,
             "personaMode": self.persona_mode,
             "durationSeconds": duration_sec,
             "clientHasLocalRecorder": self.client_has_local_recorder,
+            "tracksAvailable": tracks_available,
             "transcripts": self.transcripts,
             "aiBytes": ai_bytes,
             "clientBytes": client_bytes,
@@ -286,8 +303,16 @@ class CloudSessionAudioRecorder:
         except Exception:
             pass
 
-        if upload_if_needed and not self.client_has_local_recorder:
-            self._upload_backup(duration_sec, ai_wav if has_ai else None, user_wav if has_user else None, client_wav if has_client else None, call_line_wav if has_call_line else None, combined_wav if has_combined else None)
+        if upload_if_needed and tracks_available:
+            self._upload_backup(
+                duration_sec,
+                ai_wav if has_ai else None,
+                user_wav if has_user else None,
+                client_wav if has_client else None,
+                call_line_wav if has_call_line else None,
+                combined_wav if has_combined else None,
+                on_uploaded=on_uploaded,
+            )
 
         self._prune_old_dirs()
         return meta
@@ -300,9 +325,10 @@ class CloudSessionAudioRecorder:
         client_wav: Optional[Path],
         call_line_wav: Optional[Path],
         combined_wav: Optional[Path],
+        on_uploaded: Optional[Any] = None,
     ) -> None:
         def _b64(p: Optional[Path]) -> str:
-            if p is None or not p.exists() or p.stat().st_size <= 44:
+            if p is None or not p.exists() or p.stat().st_size <= 44 or p.stat().st_size > 10 * 1024 * 1024:
                 return ""
             return base64.b64encode(p.read_bytes()).decode("ascii")
 
@@ -326,7 +352,13 @@ class CloudSessionAudioRecorder:
 
         def _post() -> None:
             try:
-                requests.post(CLOUD_RECORDING_URL, json=payload, timeout=20)
+                res = requests.post(CLOUD_RECORDING_URL, json=payload, timeout=20)
+                if res.ok and callable(on_uploaded):
+                    try:
+                        data = res.json()
+                        on_uploaded(data)
+                    except Exception:
+                        pass
             except Exception as err:
                 print(f"[CloudAudioRecorder] Backup upload notice for {self.session_id}: {err}")
 

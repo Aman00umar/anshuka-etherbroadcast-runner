@@ -95,6 +95,7 @@ class CloudDeviceBridgeManager:
         self.mobile_events_sockets: Set[WebSocket] = set()
         self.standby_live_sockets: Set[WebSocket] = set()
         self.recent_call_logs: List[Dict[str, Any]] = []
+        self.recent_server_recordings: List[Dict[str, Any]] = []
         self.truth_events: List[Dict[str, Any]] = []
 
     def get_primary_device_id(self) -> Optional[str]:
@@ -350,7 +351,67 @@ class CloudDeviceBridgeManager:
             if fut and not fut.done():
                 fut.set_result(msg)
 
+    def attach_server_recording(
+        self,
+        session_id: str,
+        caller_number: str = "",
+        tracks_available: Optional[List[str]] = None,
+        playback_urls: Optional[Dict[str, str]] = None,
+    ) -> None:
+        rec_sid = str(session_id or "").strip()
+        if not rec_sid:
+            return
+        tracks = list(tracks_available or ["combined"])
+        tracks_summary = ", ".join(tracks)
+        audio_tracks: Dict[str, Any] = {}
+        for t_name in tracks:
+            u = (playback_urls or {}).get(t_name) or f"https://anshuka.in/api/live/recording/audio?sessionId={rec_sid}&track={t_name}"
+            if isinstance(u, str) and u.startswith("/"):
+                u = f"https://anshuka.in{u}"
+            audio_tracks[f"remote_{t_name}"] = u
+            if t_name == "combined":
+                audio_tracks["remoteCombinedUrl"] = u
+
+        digits = "".join(ch for ch in str(caller_number or "") if ch.isdigit())[-10:]
+        now_ms = int(time.time() * 1000)
+        entry = {
+            "sessionId": rec_sid,
+            "phoneSuffix": digits,
+            "audioTracks": audio_tracks,
+            "tracksSummary": tracks_summary,
+            "createdAtMs": now_ms,
+        }
+        self.recent_server_recordings = [e for e in self.recent_server_recordings if e.get("sessionId") != rec_sid]
+        self.recent_server_recordings.insert(0, entry)
+        del self.recent_server_recordings[30:]
+
+        for c in self.recent_call_logs:
+            if c.get("recordingSessionId") and c.get("recordingSessionId") != rec_sid:
+                continue
+            c_digits = "".join(ch for ch in str(c.get("caller") or "") if ch.isdigit())[-10:]
+            if digits and c_digits and digits != c_digits:
+                continue
+            c["recordingSessionId"] = rec_sid
+            c["audioTracks"] = {**(c.get("audioTracks") or {}), **audio_tracks}
+            if tracks_summary:
+                c["tracksSummary"] = tracks_summary
+            self._persist_call_record(c, prepend=False)
+            break
+
     def _persist_call_record(self, record: Dict[str, Any], prepend: bool = True) -> None:
+        if not record.get("recordingSessionId"):
+            c_digits = "".join(ch for ch in str(record.get("caller") or "") if ch.isdigit())[-10:]
+            now_ms = int(time.time() * 1000)
+            for r in self.recent_server_recordings:
+                if now_ms - int(r.get("createdAtMs") or 0) > 180_000:
+                    continue
+                if c_digits and r.get("phoneSuffix") and c_digits != r.get("phoneSuffix"):
+                    continue
+                record["recordingSessionId"] = r["sessionId"]
+                record["audioTracks"] = r["audioTracks"]
+                record["tracksSummary"] = r["tracksSummary"]
+                break
+
         if prepend:
             self.recent_call_logs.insert(0, record)
             del self.recent_call_logs[MAX_CALL_LOGS:]
