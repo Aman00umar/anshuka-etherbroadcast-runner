@@ -38,17 +38,18 @@
     "updatedAt": 1797387336390
   },
   "9999554484": {
-    "displayName": "मनोज दुआ जी (Manoj Dua Ji — Alt 1)",
+    "displayName": "गौतम दुआ जी (Son Gautam Dua)",
     "phoneNumber": "+919999554484",
-    "relationship": "सर / गुरुजी (Employer — H M ENTERPRISES)",
-    "category": "EMPLOYER_VIP",
-    "summary": "मनोज दुआ जी (Manoj Dua Ji — Alt 1), अमन कुमार जी के सर और गुरुजी हैं (H M ENTERPRISES — Shop)। सभी संबंधित नंबर: +919811050300, +919899051012, +919999554484, +919711050300।",
+    "relationship": "मनोज दुआ जी के बेटे — गौतम दुआ (H M ENTERPRISES)",
+    "category": "EMPLOYER_FAMILY_VIP",
+    "summary": "गौतम दुआ जी, मनोज दुआ जी (H M ENTERPRISES) के बेटे हैं और +919999554484 नंबर से कॉल करते/अटेंड करते हैं।",
     "facts": {
       "organization": "H M ENTERPRISES (Manoj दुआ Shop)",
-      "preferred_tone_style": "अत्यंत सम्मानजनक आदरपूर्ण हिंदी (नमस्ते मनोज सर / दुआ जी)",
-      "linked_numbers": "+919811050300, +919899051012, +919999554484, +919711050300"
+      "number_label": "Son Gautam Dua",
+      "preferred_tone_style": "सम्मानजनक आदरपूर्ण हिंदी (नमस्ते गौतम जी)",
+      "parent_contact": "मनोज दुआ जी (+919899051012, +919811050300, +919711050300)"
     },
-    "updatedAt": 1797387336390
+    "updatedAt": 1797387599641
   },
   "9711050300": {
     "displayName": "मनोज दुआ जी (Manoj Dua Ji — Alt 2)",
