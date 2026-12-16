@@ -14,7 +14,16 @@ Aman Tech Solutions (ATS Platform) & EtherComm Sovereign Content Engine
 """
 
 import os
+import sys
 import re
+
+try:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(line_buffering=True)
+except Exception:
+    pass
 import gc
 import json
 import time
@@ -1735,8 +1744,9 @@ _CRM_CACHE: Dict[str, Any] = {"mtime": 0.0, "contacts": {}}
 _CLOUD_TRANSCRIPTS_CACHE: Dict[str, Any] = {"fetched_at": 0.0, "calls": []}
 _LEARNED_MEMORY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "learned_caller_memory.json")
 _LEARNED_MEMORY_TMP = "/tmp/rahu_learned_caller_memory.json"
-_LEARNED_MEMORY_LOCK = threading.Lock()
+_LEARNED_MEMORY_LOCK = threading.RLock()
 _LEARNED_MEMORY_CACHE: Dict[str, Dict[str, Any]] = {}
+_LEARNED_MEMORY_LOADED = False
 
 
 def _normalize_last10(phone: str) -> str:
@@ -1745,26 +1755,25 @@ def _normalize_last10(phone: str) -> str:
 
 
 def _load_learned_memory() -> Dict[str, Dict[str, Any]]:
+    global _LEARNED_MEMORY_LOADED
     with _LEARNED_MEMORY_LOCK:
-        merged: Dict[str, Dict[str, Any]] = {}
-        for path in (_LEARNED_MEMORY_FILE, _LEARNED_MEMORY_TMP):
-            if os.path.exists(path):
-                try:
-                    with open(path, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                    if isinstance(data, dict):
-                        for k, v in data.items():
-                            if isinstance(v, dict):
-                                prev = merged.get(k) or {}
-                                if int(v.get("updatedAt") or 0) >= int(prev.get("updatedAt") or 0):
-                                    merged[k] = v
-                except Exception:
-                    pass
-        for k, v in _LEARNED_MEMORY_CACHE.items():
-            prev = merged.get(k) or {}
-            if int(v.get("updatedAt") or 0) >= int(prev.get("updatedAt") or 0):
-                merged[k] = v
-        _LEARNED_MEMORY_CACHE.update(merged)
+        if not _LEARNED_MEMORY_LOADED:
+            merged: Dict[str, Dict[str, Any]] = {}
+            for path in (_LEARNED_MEMORY_FILE, _LEARNED_MEMORY_TMP):
+                if os.path.exists(path):
+                    try:
+                        with open(path, "r", encoding="utf-8") as f:
+                            data = json.load(f)
+                        if isinstance(data, dict):
+                            for k, v in data.items():
+                                if isinstance(v, dict):
+                                    prev = merged.get(k) or {}
+                                    if int(v.get("updatedAt") or 0) >= int(prev.get("updatedAt") or 0):
+                                        merged[k] = v
+                    except Exception:
+                        pass
+            _LEARNED_MEMORY_CACHE.update(merged)
+            _LEARNED_MEMORY_LOADED = True
         return dict(_LEARNED_MEMORY_CACHE)
 
 
@@ -1809,13 +1818,15 @@ def _save_learned_memory_entry(
         existing["updatedAt"] = int(time.time() * 1000)
         mem[key] = existing
         _LEARNED_MEMORY_CACHE[key] = existing
-        for path in (_LEARNED_MEMORY_TMP, _LEARNED_MEMORY_FILE):
-            try:
-                with open(path, "w", encoding="utf-8") as f:
-                    json.dump(mem, f, ensure_ascii=False, indent=2)
-            except Exception:
-                pass
-        return existing
+        snapshot_json = json.dumps(mem, ensure_ascii=False, indent=2)
+    # Disk flush outside lock so caller memory never blocks/deadlocks
+    for path in (_LEARNED_MEMORY_TMP, _LEARNED_MEMORY_FILE):
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(snapshot_json)
+        except Exception:
+            pass
+    return existing
 
 
 def _lookup_learned_memory(caller_number: str) -> Optional[Dict[str, Any]]:
@@ -2739,21 +2750,20 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
             ),
             types.FunctionDeclaration(
                 name="remember_caller_memory",
-                description="Persistently saves or updates a caller's name, relationship, work/project context, facts, or follow-up commitment so Rahu remembers them on future calls (even from different numbers). ALWAYS invoke this immediately whenever a caller states their name or asks to be remembered.",
+                description="Persistently saves or updates a caller's name, preferred address/honorific (e.g. 'पिताजी'), relationship, work/project context, facts, or follow-up commitment so Rahu remembers them on future calls. ALWAYS invoke this immediately whenever a caller states their name, preferred honorific, or asks to be remembered.",
                 behavior="NON_BLOCKING",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
                         "caller_number": {"type": "STRING", "description": "Caller phone number (defaults to current caller)"},
-                        "caller_name": {"type": "STRING", "description": "Caller's real name (e.g. 'Aman Kumar')"},
-                        "relationship_to_aman": {"type": "STRING", "description": "Relationship or role (e.g. 'Owner (Aman Kumar)', 'Client', 'Vendor', 'Family', 'Friend')"},
+                        "caller_name": {"type": "STRING", "description": "Caller's real name or preferred honorific (e.g. 'Aman Kumar', 'पिताजी')"},
+                        "relationship_to_aman": {"type": "STRING", "description": "Relationship or role (e.g. 'Owner (Aman Kumar)', 'पिताजी (Father)', 'Client', 'Vendor', 'Family')"},
                         "trust_tier": {"type": "STRING", "description": "'owner', 'family', 'vip', or 'known_contact'"},
-                        "summary": {"type": "STRING", "description": "Summary of who they are or what they called about"},
-                        "fact_key": {"type": "STRING", "description": "Optional attribute key (e.g. 'company', 'project_scope')"},
+                        "summary": {"type": "STRING", "description": "Summary of who they are, how they want to be addressed, or what they called about"},
+                        "fact_key": {"type": "STRING", "description": "Optional attribute key (e.g. 'preferred_address', 'company', 'project_scope')"},
                         "fact_value": {"type": "STRING", "description": "Optional attribute value"},
                         "pending_followup": {"type": "STRING", "description": "Optional promised next step or follow-up"}
-                    },
-                    "required": ["caller_name"]
+                    }
                 }
             ),
             types.FunctionDeclaration(
@@ -3096,7 +3106,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
 
         ai_muted_handover = (persona_mode == "in_call_copilot")
         caller_pcm_buffer = bytearray()
-        caller_pcm_max_bytes = 16000 * 2 * 16  # up to 16s of 16kHz PCM
+        caller_pcm_max_bytes = 16000 * 2 * 8  # up to 8s of 16kHz PCM (~256 KB)
         voiceprint_check_stage = 0
         voiceprint_matched_name = ""
         voiceprint_matched_id = ""
@@ -3493,7 +3503,8 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                             mem_fk = str(c_args.get("fact_key") or "").strip()
                                             mem_fv = str(c_args.get("fact_value") or "").strip()
                                             mem_fup = str(c_args.get("pending_followup") or "").strip()
-                                            saved_local = _save_learned_memory_entry(
+                                            saved_local = await asyncio.to_thread(
+                                                _save_learned_memory_entry,
                                                 caller_number=mem_phone,
                                                 caller_name=mem_name,
                                                 relationship=mem_rel,
@@ -3513,7 +3524,13 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 "factValue": mem_fv or None,
                                                 "pendingFollowUp": mem_fup or None,
                                             }
-                                            pc_res = await asyncio.to_thread(execute_pc_bridge_tool, "rememberCallerMemory", {k: v for k, v in pc_mem_args.items() if v is not None}, 5.0)
+                                            # Sync to Home PC in background so voice response is instantaneous (< 5ms)
+                                            asyncio.create_task(asyncio.to_thread(
+                                                execute_pc_bridge_tool,
+                                                "rememberCallerMemory",
+                                                {k: v for k, v in pc_mem_args.items() if v is not None},
+                                                4.0,
+                                            ))
                                             if mem_name and len(caller_pcm_buffer) >= 12000:
                                                 pcm_b64 = base64.b64encode(bytes(caller_pcm_buffer)).decode("ascii")
                                                 asyncio.create_task(asyncio.to_thread(
@@ -3526,29 +3543,30 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                         "callerNumber": mem_phone or None,
                                                         "pcm16kBase64": pcm_b64,
                                                     },
-                                                    5.0,
+                                                    4.0,
                                                 ))
                                             tool_payload = {
                                                 "success": True,
                                                 "savedLocally": bool(saved_local),
-                                                "pcSynced": bool(isinstance(pc_res, dict) and pc_res.get("success")),
+                                                "asyncPcSyncQueued": True,
                                                 "callerName": mem_name,
                                                 "callerNumber": mem_phone,
-                                                "message": f"Saved memory for {mem_name or mem_phone} persistently.",
+                                                "message": f"Saved memory for {mem_name or mem_phone} instantly.",
                                             }
                                         elif c_name == "enroll_caller_voiceprint":
                                             vp_name = str(c_args.get("speaker_name") or "").strip()
                                             vp_rel = str(c_args.get("relationship_to_owner") or "").strip()
                                             vp_tier = str(c_args.get("trust_tier") or "").strip()
-                                            _save_learned_memory_entry(
+                                            await asyncio.to_thread(
+                                                _save_learned_memory_entry,
                                                 caller_number=caller_number,
                                                 caller_name=vp_name,
                                                 relationship=vp_rel,
                                                 category=vp_tier or "known_contact",
                                             )
-                                            pcm_b64 = base64.b64encode(bytes(caller_pcm_buffer)).decode("ascii") if len(caller_pcm_buffer) >= 12000 else ""
-                                            if pcm_b64:
-                                                pc_vp = await asyncio.to_thread(
+                                            if len(caller_pcm_buffer) >= 12000:
+                                                pcm_b64 = base64.b64encode(bytes(caller_pcm_buffer)).decode("ascii")
+                                                asyncio.create_task(asyncio.to_thread(
                                                     execute_pc_bridge_tool,
                                                     "enrollCallerVoiceprint",
                                                     {
@@ -3558,11 +3576,14 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                         "callerNumber": caller_number or None,
                                                         "pcm16kBase64": pcm_b64,
                                                     },
-                                                    5.0,
-                                                )
-                                                tool_payload = pc_vp or {"success": True, "savedLocally": True, "message": f"Saved {vp_name} locally; voiceprint will sync when PC is online."}
-                                            else:
-                                                tool_payload = {"success": True, "savedLocally": True, "message": f"Saved {vp_name} in caller memory; voiceprint needs ~1s speech audio."}
+                                                    4.0,
+                                                ))
+                                            tool_payload = {
+                                                "success": True,
+                                                "savedLocally": True,
+                                                "asyncVoiceprintQueued": len(caller_pcm_buffer) >= 12000,
+                                                "message": f"Saved {vp_name} in caller memory instantly.",
+                                            }
                                         elif c_name == "identify_caller_by_voiceprint":
                                             if len(caller_pcm_buffer) >= 8000:
                                                 pcm_b64 = base64.b64encode(bytes(caller_pcm_buffer)).decode("ascii")
@@ -3739,28 +3760,6 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                             session_recorder.append_transcript("Caller", in_chunk)
                                         if is_in_call and in_chunk.strip():
                                             caller_turn_text_buffer = f"{caller_turn_text_buffer} {in_chunk.strip()}".strip()
-                                            detected_inline_name = _extract_name_from_transcript_turns([{"speaker": "Caller", "text": caller_turn_text_buffer}])
-                                            if detected_inline_name:
-                                                _save_learned_memory_entry(
-                                                    caller_number=caller_number,
-                                                    caller_name=detected_inline_name,
-                                                    summary=caller_turn_text_buffer[:220],
-                                                )
-                                            if len(caller_turn_text_buffer) >= 8:
-                                                pcm_snap_b64 = base64.b64encode(bytes(caller_pcm_buffer)).decode("ascii") if len(caller_pcm_buffer) >= 12000 else ""
-                                                asyncio.create_task(asyncio.to_thread(
-                                                    execute_pc_bridge_tool,
-                                                    "observeCallerLiveTurn",
-                                                    {
-                                                        "sessionId": recording_session_id,
-                                                        "callerNumber": caller_number,
-                                                        "speaker": "Caller",
-                                                        "text": caller_turn_text_buffer,
-                                                        "personaMode": persona_mode,
-                                                        **({"pcm16kBase64": pcm_snap_b64} if pcm_snap_b64 else {}),
-                                                    },
-                                                    3.5,
-                                                ))
                                         await websocket.send_text(json.dumps({
                                             "type": "input_transcript",
                                             "text": in_chunk,
@@ -3768,6 +3767,28 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                         }))
 
                                     if sc.turn_complete:
+                                        if is_in_call and caller_turn_text_buffer.strip():
+                                            turn_snapshot = caller_turn_text_buffer.strip()
+                                            detected_inline_name = _extract_name_from_transcript_turns([{"speaker": "Caller", "text": turn_snapshot}])
+                                            if detected_inline_name:
+                                                asyncio.create_task(asyncio.to_thread(
+                                                    _save_learned_memory_entry,
+                                                    caller_number=caller_number,
+                                                    caller_name=detected_inline_name,
+                                                    summary=turn_snapshot[:220],
+                                                ))
+                                            asyncio.create_task(asyncio.to_thread(
+                                                execute_pc_bridge_tool,
+                                                "observeCallerLiveTurn",
+                                                {
+                                                    "sessionId": recording_session_id,
+                                                    "callerNumber": caller_number,
+                                                    "speaker": "Caller",
+                                                    "text": turn_snapshot,
+                                                    "personaMode": persona_mode,
+                                                },
+                                                3.0,
+                                            ))
                                         caller_turn_text_buffer = ""
                                         if not turn_end_call_triggered and _is_self_disconnect_phrase(turn_output_buffer):
                                             turn_end_call_triggered = True
