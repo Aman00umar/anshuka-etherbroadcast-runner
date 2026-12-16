@@ -457,6 +457,19 @@ class CloudDeviceBridgeManager:
 
     async def broadcast_mobile_event(self, payload: Dict[str, Any]) -> int:
         """Broadcasts real-time website/alert/callback events across ALL connected mobile & rooted device sockets."""
+        evt_type = str(payload.get("type") or payload.get("eventKind") or "").lower()
+        if evt_type == "incoming_call" and not payload.get("forceRing"):
+            now_ms = int(time.time() * 1000)
+            last_ring_ms = int(getattr(self, "_last_incoming_call_ms", 0) or 0)
+            has_active_call = any(
+                isinstance(st.get("activeCall"), dict) and str(st["activeCall"].get("state") or "").upper() in ("ACTIVE", "CONNECTED", "RINGING", "DIALING")
+                for st in self.device_states.values()
+            )
+            if has_active_call or (now_ms - last_ring_ms < 30_000):
+                print(f"[BridgeManager] 🛡️ Suppressed duplicate/concurrent incoming_call (has_active={has_active_call})")
+                return 0
+            self._last_incoming_call_ms = now_ms
+
         delivered = 0
         raw = json.dumps(payload)
         for ws in list(self.mobile_events_sockets):
