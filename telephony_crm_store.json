@@ -356,9 +356,9 @@
       "phoneNumber": "9811050300",
       "displayName": "मनोज दुआ जी (Manoj Dua Ji)",
       "category": "EMPLOYER_VIP",
-      "organization": "Workplace / Employer (Aman Ji's Sir / Guruji)",
+      "organization": "H M ENTERPRISES — Manoj दुआ (Shop)",
       "relationship": "सर / गुरुजी (Employer — जिनके यहाँ अमन जी काम करते हैं)",
-      "summary": "मनोज दुआ जी, अमन कुमार जी के सर और गुरुजी हैं (जहाँ अमन जी कार्यरत हैं)। कॉल उठते ही अत्यंत सम्मान से 'नमस्ते मनोज सर / दुआ जी' कहकर अभिवादन करें। कभी भी इनका नाम या पहचान न पूछें और न ही इन्हें होल्ड पर रखें। स्पष्ट बताएं कि अमन जी अभी थोड़ा व्यस्त हैं या कॉल नहीं उठा पा रहे हैं और फ्री होते ही वापस कॉल करेंगे; विनम्रता से पूछें कि क्या ऑफिस, आधार/फोटोशॉप या किसी काम से जुड़ा कोई जरूरी संदेश या समय बताना है।",
+      "summary": "मनोज दुआ जी (H M ENTERPRISES — Shop), अमन कुमार जी के सर और गुरुजी हैं जिनके यहाँ अमन जी काम करते हैं। इनका दूसरा नंबर +919899051012 भी है। कॉल उठते ही अत्यंत सम्मान से नमस्ते मनोज सर / दुआ जी कहकर अभिवादन करें। कभी भी इनका नाम या पहचान न पूछें।",
       "lastCallDate": "2026-12-15T14:43:10.366Z",
       "totalCallsCount": 7,
       "calls": [
@@ -370,7 +370,12 @@
       "pendingActionItems": [
         "अमन जी को तुरंत सूचित करना कि मनोज दुआ सर का कॉल आया था",
         "यदि किसी कार्य, समय या अपॉइंटमेंट का संदेश हो तो नोट कर लेना"
-      ]
+      ],
+      "toneStyle": "अत्यंत सम्मानजनक आदरपूर्ण हिंदी (नमस्ते मनोज सर / दुआ जी)",
+      "alternateNumbers": [
+        "+919899051012"
+      ],
+      "updatedAt": 1797386792182
     },
     "9289029129": {
       "phoneNumber": "9289029129",
@@ -412,6 +417,27 @@
         "Check demo/open-box/prototype testing unit or starter discount availability",
         "Get direct WhatsApp number & preferred callback time for Aman Ji"
       ]
+    },
+    "9899051012": {
+      "phoneNumber": "+919899051012",
+      "displayName": "मनोज दुआ जी (Manoj Dua Ji — Shop)",
+      "category": "EMPLOYER_VIP",
+      "organization": "H M ENTERPRISES — Manoj दुआ (Shop)",
+      "relationship": "सर / गुरुजी (Employer — H M ENTERPRISES)",
+      "toneStyle": "अत्यंत सम्मानजनक आदरपूर्ण हिंदी (नमस्ते मनोज सर / दुआ जी)",
+      "summary": "मनोज दुआ जी का H M ENTERPRISES (Shop) नंबर (+919899051012), जो Google Contacts में सेव है। इनका मुख्य नंबर +919811050300 भी है। ये अमन कुमार जी के सर और गुरुजी हैं। कॉल उठते ही अत्यंत सम्मान से नमस्ते मनोज सर / दुआ जी कहकर अभिवादन करें।",
+      "alternateNumbers": [
+        "+919811050300"
+      ],
+      "lastCallDate": null,
+      "totalCallsCount": 0,
+      "calls": [],
+      "audioRecordings": [],
+      "pendingActionItems": [
+        "अमन जी को तुरंत सूचित करना कि मनोज दुआ सर (H M ENTERPRISES) का कॉल आया था"
+      ],
+      "updatedAt": 1797386792182
     }
-  }
+  },
+  "updatedAt": 1797386792182
 }
