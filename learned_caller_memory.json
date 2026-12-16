@@ -16,25 +16,51 @@
     "phoneNumber": "+919811050300",
     "relationship": "सर / गुरुजी (Employer — H M ENTERPRISES)",
     "category": "EMPLOYER_VIP",
-    "summary": "मनोज दुआ जी (Manoj Dua Ji), अमन कुमार जी के सर और गुरुजी हैं (H M ENTERPRISES — Shop)। कॉल उठते ही सम्मान से नमस्ते मनोज सर / दुआ जी कहकर बात करें।",
+    "summary": "मनोज दुआ जी (Manoj Dua Ji), अमन कुमार जी के सर और गुरुजी हैं (H M ENTERPRISES — Shop)। सभी संबंधित नंबर: +919811050300, +919899051012, +919999554484, +919711050300।",
     "facts": {
       "organization": "H M ENTERPRISES (Manoj दुआ Shop)",
       "preferred_tone_style": "अत्यंत सम्मानजनक आदरपूर्ण हिंदी (नमस्ते मनोज सर / दुआ जी)",
-      "linked_numbers": "+919811050300, +919899051012"
+      "linked_numbers": "+919811050300, +919899051012, +919999554484, +919711050300"
     },
-    "updatedAt": 1797386792182
+    "updatedAt": 1797387336390
   },
   "9899051012": {
     "displayName": "मनोज दुआ जी (Manoj Dua Ji — Shop)",
     "phoneNumber": "+919899051012",
     "relationship": "सर / गुरुजी (Employer — H M ENTERPRISES)",
     "category": "EMPLOYER_VIP",
-    "summary": "मनोज दुआ जी (Manoj Dua Ji — Shop), अमन कुमार जी के सर और गुरुजी हैं (H M ENTERPRISES — Shop)। कॉल उठते ही सम्मान से नमस्ते मनोज सर / दुआ जी कहकर बात करें।",
+    "summary": "मनोज दुआ जी (Manoj Dua Ji — Shop), अमन कुमार जी के सर और गुरुजी हैं (H M ENTERPRISES — Shop)। सभी संबंधित नंबर: +919811050300, +919899051012, +919999554484, +919711050300।",
     "facts": {
       "organization": "H M ENTERPRISES (Manoj दुआ Shop)",
       "preferred_tone_style": "अत्यंत सम्मानजनक आदरपूर्ण हिंदी (नमस्ते मनोज सर / दुआ जी)",
-      "linked_numbers": "+919811050300, +919899051012"
+      "linked_numbers": "+919811050300, +919899051012, +919999554484, +919711050300"
     },
-    "updatedAt": 1797386792182
+    "updatedAt": 1797387336390
+  },
+  "9999554484": {
+    "displayName": "मनोज दुआ जी (Manoj Dua Ji — Alt 1)",
+    "phoneNumber": "+919999554484",
+    "relationship": "सर / गुरुजी (Employer — H M ENTERPRISES)",
+    "category": "EMPLOYER_VIP",
+    "summary": "मनोज दुआ जी (Manoj Dua Ji — Alt 1), अमन कुमार जी के सर और गुरुजी हैं (H M ENTERPRISES — Shop)। सभी संबंधित नंबर: +919811050300, +919899051012, +919999554484, +919711050300।",
+    "facts": {
+      "organization": "H M ENTERPRISES (Manoj दुआ Shop)",
+      "preferred_tone_style": "अत्यंत सम्मानजनक आदरपूर्ण हिंदी (नमस्ते मनोज सर / दुआ जी)",
+      "linked_numbers": "+919811050300, +919899051012, +919999554484, +919711050300"
+    },
+    "updatedAt": 1797387336390
+  },
+  "9711050300": {
+    "displayName": "मनोज दुआ जी (Manoj Dua Ji — Alt 2)",
+    "phoneNumber": "+919711050300",
+    "relationship": "सर / गुरुजी (Employer — H M ENTERPRISES)",
+    "category": "EMPLOYER_VIP",
+    "summary": "मनोज दुआ जी (Manoj Dua Ji — Alt 2), अमन कुमार जी के सर और गुरुजी हैं (H M ENTERPRISES — Shop)। सभी संबंधित नंबर: +919811050300, +919899051012, +919999554484, +919711050300।",
+    "facts": {
+      "organization": "H M ENTERPRISES (Manoj दुआ Shop)",
+      "preferred_tone_style": "अत्यंत सम्मानजनक आदरपूर्ण हिंदी (नमस्ते मनोज सर / दुआ जी)",
+      "linked_numbers": "+919811050300, +919899051012, +919999554484, +919711050300"
+    },
+    "updatedAt": 1797387336390
   }
 }
