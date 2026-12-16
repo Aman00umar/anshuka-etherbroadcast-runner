@@ -1946,7 +1946,7 @@ async def scheduled_callbacks_loop():
     """Fires timer-deferred owner callbacks reliably even after a voice WebSocket closes."""
     while True:
         try:
-            await asyncio.sleep(15)
+            await asyncio.sleep(5)
             now_ms = int(time.time() * 1000)
             changed = False
             for cb in list(bridge_manager.scheduled_callbacks):
@@ -1958,14 +1958,15 @@ async def scheduled_callbacks_loop():
                     changed = True
                     topic = str(cb.get("topic") or "शेड्यूल्ड अपडेट")
                     target_phone = str(cb.get("targetPhone") or "").strip()
+                    contact_name = str(cb.get("contactName") or "Caller").strip()
                     if cb.get("mode") == "cellular_sim" and target_phone:
                         try:
                             await bridge_manager.send_command(
                                 "DIAL_CALL",
                                 {
                                     "phoneNumber": target_phone,
-                                    "goal": f"अमन जी को यह शेड्यूल्ड अपडेट बताएं: {topic}",
-                                    "contactName": "Aman Kumar",
+                                    "goal": f"{contact_name} को शेड्यूल्ड कॉलबैक करें और यह संदेश/अपडेट दें: {topic}",
+                                    "contactName": contact_name,
                                 },
                                 cb.get("deviceId") or None,
                             )
@@ -3007,11 +3008,11 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                         },
                         "delivery_mode": {
                             "type": "STRING",
-                            "description": "'in_app' (ring Rahu Owner app, default) or 'cellular_sim' (dial Aman's secondary phone via active rooted SIM)"
+                            "description": "'cellular_sim' (dial the caller's phone number via SIM — ALWAYS use this when on a cellular call!) or 'in_app' (ring Rahu Owner app)"
                         },
                         "target_phone": {
                             "type": "STRING",
-                            "description": "Secondary phone number to dial when delivery_mode='cellular_sim'"
+                            "description": "Phone number to dial when delivery_mode='cellular_sim' (defaults to current cellular caller number if omitted)"
                         },
                         "is_recurring": {
                             "type": "BOOLEAN",
@@ -3633,17 +3634,17 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                     return False
                 return bool(
                     re.search(
-                        r"(?:मैं|हम|राहु|i(?:'m| am))\s+(?:कॉल|सेशन|लाइव\s*(?:मोड|कॉल|सेशन)|फोन|call|session|line)\s+(?:अभी\s+)?(?:डिस्कनेक्ट|काट|बंद|disconnect|end|hang\s*up)\s+(?:कर\s+रही\s+हूँ|कर\s+रहा\s+हूँ|कर\s+रहे\s+हैं|कर\s+दिया\s+है|रही\s+हूँ|रहा\s+हूँ)",
+                        r"(?:मैं|मैंने|हम|हमने|राहु|i(?:'m| am|'ve| have))\s+(?:कॉल|सेशन|लाइव\s*(?:मोड|कॉल|सेशन)|फोन|call|session|line)\s+(?:अभी\s+)?(?:डिस्कनेक्ट|काट|कट|बंद|समाप्त|disconnect|disconnected|end|ended|hang\s*up|hung\s*up)\s+(?:कर\s+रही\s+हूँ|कर\s+रहा\s+हूँ|कर\s+रहे\s+हैं|कर\s+दिया\s+(?:है)?|कर\s+दी\s+(?:है)?|रही\s+हूँ|रहा\s+हूँ)?",
                         norm,
                         re.IGNORECASE,
                     )
                     or re.search(
-                        r"(?:disconnecting|ending|hanging up|closing)\s+(?:the\s+|this\s+)?(?:call|live\s*(?:session|mode)|line)\b",
+                        r"(?:disconnecting|ending|hanging up|closing|i(?:'ve| have)\s+(?:ended|disconnected|hung\s*up))\s+(?:the\s+|this\s+)?(?:call|live\s*(?:session|mode)|line)\b",
                         norm,
                         re.IGNORECASE,
                     )
                     or re.search(
-                        r"कॉल\s+(?:डिस्कनेक्ट|काट|बंद)\s+(?:कर\s+(?:रही|रहा)\s+हूँ|कर\s+दी\s+(?:गई\s+)?है|कर\s+रहे\s+हैं)",
+                        r"(?:कॉल|सेशन|फोन)\s+(?:डिस्कनेक्ट|काट|कट|बंद|समाप्त)\s+(?:कर\s+(?:रही|रहा)\s+हूँ|कर\s+दिया(?:\s+है)?|कर\s+दी(?:\s+गई)?(?:\s+है)?|कर\s+रहे\s+हैं|हो\s+गई(?:\s+है)?)",
                         norm,
                         re.IGNORECASE,
                     )
@@ -3721,14 +3722,26 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                         if c_name == "schedule_recall":
                                             interval = int(c_args.get("interval_minutes", 60))
                                             reason = str(c_args.get("reason", "अमन जी का चेक-इन"))
-                                            delivery_mode = str(c_args.get("delivery_mode", "in_app")).strip().lower()
-                                            target_phone = str(c_args.get("target_phone", "")).strip()
+                                            explicit_mode = str(c_args.get("delivery_mode") or "").strip().lower()
+                                            target_phone = str(c_args.get("target_phone") or "").strip()
+                                            has_cellular_caller = (
+                                                len(_normalize_last10(caller_number or "")) >= 7
+                                                and persona_mode != "owner_copilot"
+                                            )
+                                            if has_cellular_caller and explicit_mode != "in_app":
+                                                if not target_phone:
+                                                    target_phone = str(caller_number).strip()
+                                                delivery_mode = "cellular_sim"
+                                            else:
+                                                delivery_mode = explicit_mode or ("cellular_sim" if target_phone else "in_app")
                                             is_rec = bool(c_args.get("is_recurring", False))
+                                            cb_contact_name = str((resolved_caller_ctx or {}).get("displayName") or caller_number or "Caller").strip()
                                             cb_entry = bridge_manager.add_scheduled_callback(
                                                 delay_minutes=interval,
                                                 topic=reason,
                                                 mode=delivery_mode,
                                                 target_phone=target_phone,
+                                                contact_name=cb_contact_name,
                                             )
                                             trigger_at = int(cb_entry["triggerAtMs"])
                                             item = {

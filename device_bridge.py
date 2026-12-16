@@ -427,6 +427,7 @@ class CloudDeviceBridgeManager:
         mode: str = "in_app",
         target_phone: str = "",
         device_id: Optional[str] = None,
+        contact_name: str = "",
     ) -> Dict[str, Any]:
         now_ms = int(time.time() * 1000)
         trigger_at_ms = now_ms + max(1, int(delay_minutes)) * 60 * 1000
@@ -437,6 +438,7 @@ class CloudDeviceBridgeManager:
             "topic": topic or "वेबसाइट / सिस्टम अपडेट",
             "mode": "cellular_sim" if mode == "cellular_sim" or bool(target_phone.strip()) else "in_app",
             "targetPhone": target_phone.strip(),
+            "contactName": contact_name.strip(),
             "deviceId": device_id or "",
             "status": "SCHEDULED",
             "createdAtMs": now_ms,
