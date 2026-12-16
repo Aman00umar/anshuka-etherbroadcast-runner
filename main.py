@@ -1274,7 +1274,7 @@ async def get_cloud_contacts_pad(q: str = "", category: str = "all", limit: int 
             {"limit": 400},
             5.0,
         )
-        pc_payload = (pc_res or {}).get("result") if isinstance(pc_res, dict) else None
+        pc_payload = pc_res if isinstance(pc_res, dict) else None
         if isinstance(pc_payload, dict) and pc_payload.get("success"):
             pc_bridge_online = True
             pc_google_status = pc_payload.get("googleSyncStatus")
@@ -1523,7 +1523,7 @@ async def trigger_cloud_google_contacts_sync():
     sync_res = await asyncio.to_thread(execute_pc_bridge_tool, "syncGoogleContacts", {}, 15.0)
     return {
         "success": bool(sync_res and isinstance(sync_res, dict) and sync_res.get("success", True)),
-        "pcResult": (sync_res or {}).get("result") if isinstance(sync_res, dict) else None,
+        "pcResult": sync_res if isinstance(sync_res, dict) else None,
     }
 
 @app.get("/api/etherbroadcast/status")
