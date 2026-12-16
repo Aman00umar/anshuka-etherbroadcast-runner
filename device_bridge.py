@@ -9,6 +9,7 @@ PC is completely powered off.
 import asyncio
 import hmac
 import json
+import math
 import os
 import secrets
 import time
@@ -98,6 +99,16 @@ class CloudDeviceBridgeManager:
         self.recent_server_recordings: List[Dict[str, Any]] = []
         self.truth_events: List[Dict[str, Any]] = []
         self.scheduled_callbacks: List[Dict[str, Any]] = []
+        self.synced_contacts: Dict[str, Dict[str, Any]] = {}
+        self.presence_zones: List[Dict[str, Any]] = []
+        self.location_history: List[Dict[str, Any]] = []
+        self.owner_presence: Dict[str, Any] = {
+            "status": "UNKNOWN",
+            "labelHi": "अभी व्यस्त हैं",
+            "labelEn": "currently busy",
+            "source": "default",
+            "updatedAt": 0,
+        }
         self._state_file = "/tmp/rahu_cloud_bridge_state.json"
         self._load_persisted_state()
 
@@ -112,6 +123,14 @@ class CloudDeviceBridgeManager:
                 self.recent_server_recordings = list(data.get("recent_server_recordings") or [])[:30]
                 self.scheduled_callbacks = list(data.get("scheduled_callbacks") or [])[:30]
                 self.truth_events = list(data.get("truth_events") or [])[:MAX_TRUTH_EVENTS]
+                if isinstance(data.get("synced_contacts"), dict):
+                    self.synced_contacts = data["synced_contacts"]
+                if isinstance(data.get("presence_zones"), list):
+                    self.presence_zones = data["presence_zones"]
+                if isinstance(data.get("location_history"), list):
+                    self.location_history = list(data["location_history"])[-500:]
+                if isinstance(data.get("owner_presence"), dict):
+                    self.owner_presence = data["owner_presence"]
         except Exception as err:
             print(f"[CloudBridge] State load notice: {err}")
 
@@ -122,11 +141,275 @@ class CloudDeviceBridgeManager:
                 "recent_server_recordings": self.recent_server_recordings[:30],
                 "scheduled_callbacks": self.scheduled_callbacks[:30],
                 "truth_events": self.truth_events[:MAX_TRUTH_EVENTS],
+                "synced_contacts": self.synced_contacts,
+                "presence_zones": self.presence_zones,
+                "location_history": self.location_history[-500:],
+                "owner_presence": self.owner_presence,
             }
             with open(self._state_file, "w", encoding="utf-8") as f:
                 json.dump(payload, f)
         except Exception as err:
             print(f"[CloudBridge] State save notice: {err}")
+
+    @staticmethod
+    def _last10(phone: str) -> str:
+        digits = "".join(ch for ch in str(phone or "") if ch.isdigit())
+        return digits[-10:] if len(digits) >= 10 else digits
+
+    @staticmethod
+    def _haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+        r = 6371000.0
+        dlat = math.radians(lat2 - lat1)
+        dlon = math.radians(lon2 - lon1)
+        a = math.sin(dlat / 2) ** 2 + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon / 2) ** 2
+        return r * 2.0 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
+
+    def upsert_synced_contacts(self, contacts: List[Dict[str, Any]]) -> int:
+        count = 0
+        now_ms = int(time.time() * 1000)
+        for item in contacts:
+            if not isinstance(item, dict):
+                continue
+            raw_phone = str(item.get("phoneNumber") or item.get("phone") or "").strip()
+            name = str(item.get("name") or item.get("displayName") or "").strip()
+            key = self._last10(raw_phone)
+            if not key or len(key) < 7 or not name:
+                continue
+            self.synced_contacts[key] = {
+                "phoneNormalized": key,
+                "phoneNumber": raw_phone,
+                "name": name,
+                "relationship": str(item.get("relationship") or "").strip() or None,
+                "category": str(item.get("category") or "").strip() or None,
+                "organization": str(item.get("organization") or "").strip() or None,
+                "email": str(item.get("email") or "").strip() or None,
+                "updatedAt": now_ms,
+            }
+            count += 1
+        if count > 0:
+            self._save_persisted_state()
+        return count
+
+    def lookup_synced_contact(self, phone: str) -> Optional[Dict[str, Any]]:
+        key = self._last10(phone)
+        if not key:
+            return None
+        return self.synced_contacts.get(key)
+
+    def update_owner_presence(
+        self,
+        status: Optional[str] = None,
+        label_hi: Optional[str] = None,
+        label_en: Optional[str] = None,
+        latitude: Optional[float] = None,
+        longitude: Optional[float] = None,
+        speed_mps: Optional[float] = None,
+        source: str = "device",
+    ) -> Dict[str, Any]:
+        resolved_status = str(status or "UNKNOWN").strip().upper()
+        hi = str(label_hi or "").strip()
+        en = str(label_en or "").strip()
+        if resolved_status == "UNKNOWN" and latitude is not None and longitude is not None:
+            for z in self.presence_zones:
+                if isinstance(z.get("latitude"), (int, float)) and isinstance(z.get("longitude"), (int, float)):
+                    dist = self._haversine_meters(float(latitude), float(longitude), float(z["latitude"]), float(z["longitude"]))
+                    if dist <= float(z.get("radiusMeters") or 150):
+                        resolved_status = str(z.get("zone") or "AT_HOME").upper()
+                        hi = str(z.get("labelHi") or hi)
+                        en = str(z.get("labelEn") or en)
+                        break
+            if resolved_status == "UNKNOWN":
+                if speed_mps is not None and float(speed_mps) >= 2.2:
+                    resolved_status = "TRAVELLING"
+                else:
+                    resolved_status = "OUTSIDE_LOCAL"
+        defaults = {
+            "AT_HOME": ("अभी घर पर हैं", "at home"),
+            "AT_WORK": ("अभी ऑफिस / जॉब पर हैं", "at work"),
+            "TRAVELLING": ("अभी रास्ते में / ट्रैवल कर रहे हैं", "travelling right now"),
+            "OUTSIDE_LOCAL": ("अभी बाहर किसी काम में हैं", "currently out"),
+            "UNKNOWN": ("अभी व्यस्त हैं", "currently busy"),
+        }
+        d_hi, d_en = defaults.get(resolved_status, defaults["UNKNOWN"])
+        self.owner_presence = {
+            "status": resolved_status if resolved_status in defaults else "UNKNOWN",
+            "labelHi": hi or d_hi,
+            "labelEn": en or d_en,
+            "speedMps": speed_mps,
+            "source": source,
+            "updatedAt": int(time.time() * 1000),
+        }
+        if latitude is not None and longitude is not None:
+            self._append_location_history(
+                latitude=float(latitude),
+                longitude=float(longitude),
+                speed_mps=float(speed_mps) if speed_mps is not None else None,
+                status=self.owner_presence["status"],
+                source=source,
+            )
+        self._save_persisted_state()
+        return dict(self.owner_presence)
+
+    def _append_location_history(
+        self,
+        latitude: float,
+        longitude: float,
+        speed_mps: Optional[float] = None,
+        status: str = "UNKNOWN",
+        source: str = "device",
+    ) -> None:
+        now_ms = int(time.time() * 1000)
+        if self.location_history:
+            last = self.location_history[-1]
+            dt = now_ms - int(last.get("timestamp") or 0)
+            dist = self._haversine_meters(float(last["latitude"]), float(last["longitude"]), latitude, longitude)
+            if dt < 30_000 and dist < 20.0:
+                return
+        ist_hour = datetime.now(IST_TZ).hour
+        self.location_history.append({
+            "timestamp": now_ms,
+            "iso": datetime.now(IST_TZ).isoformat(),
+            "istHour": ist_hour,
+            "latitude": latitude,
+            "longitude": longitude,
+            "speedMps": speed_mps,
+            "status": status,
+            "source": source,
+        })
+        if len(self.location_history) > 500:
+            self.location_history = self.location_history[-500:]
+
+    def analyze_location_patterns(self, days: int = 14, auto_apply: bool = False) -> Dict[str, Any]:
+        cutoff = int(time.time() * 1000) - max(1, int(days)) * 86400 * 1000
+        pts = [p for p in self.location_history if int(p.get("timestamp") or 0) >= cutoff]
+        clusters: List[Dict[str, Any]] = []
+        night_samples = 0
+        day_samples = 0
+        travel_samples = 0
+
+        for pt in pts:
+            hr = int(pt.get("istHour") or 0)
+            is_night = hr >= 22 or hr < 7
+            is_day = 9 <= hr < 20
+            spd = pt.get("speedMps")
+            is_moving = isinstance(spd, (int, float)) and float(spd) >= 2.2
+            if is_night:
+                night_samples += 1
+            if is_day:
+                day_samples += 1
+            if is_moving:
+                travel_samples += 1
+
+            lat = float(pt["latitude"])
+            lng = float(pt["longitude"])
+            matched = next(
+                (c for c in clusters if self._haversine_meters(c["lat"], c["lng"], lat, lng) <= 150.0),
+                None,
+            )
+            if matched is None:
+                matched = {
+                    "latSum": 0.0, "lngSum": 0.0, "lat": lat, "lng": lng,
+                    "total": 0, "nightSamples": 0, "daySamples": 0, "travelSamples": 0,
+                    "hours": set(), "lastSeen": 0,
+                }
+                clusters.append(matched)
+            matched["latSum"] += lat
+            matched["lngSum"] += lng
+            matched["total"] += 1
+            matched["lat"] = matched["latSum"] / matched["total"]
+            matched["lng"] = matched["lngSum"] / matched["total"]
+            if is_night:
+                matched["nightSamples"] += 1
+            if is_day:
+                matched["daySamples"] += 1
+            if is_moving:
+                matched["travelSamples"] += 1
+            matched["hours"].add(hr)
+            matched["lastSeen"] = max(matched["lastSeen"], int(pt.get("timestamp") or 0))
+
+        serialized = sorted(
+            [
+                {
+                    "latitude": round(c["lat"], 6),
+                    "longitude": round(c["lng"], 6),
+                    "totalSamples": c["total"],
+                    "nightSamples": c["nightSamples"],
+                    "daySamples": c["daySamples"],
+                    "travelSamples": c["travelSamples"],
+                    "distinctHours": len(c["hours"]),
+                    "lastSeenIso": datetime.fromtimestamp(c["lastSeen"] / 1000, tz=IST_TZ).isoformat() if c["lastSeen"] else None,
+                }
+                for c in clusters
+            ],
+            key=lambda x: x["totalSamples"],
+            reverse=True,
+        )
+        home_cand = max([c for c in serialized if c["nightSamples"] > 0], key=lambda x: x["nightSamples"], default=None)
+        work_cand = max(
+            [
+                c for c in serialized
+                if c["daySamples"] > 0 and (
+                    home_cand is None or self._haversine_meters(c["latitude"], c["longitude"], home_cand["latitude"], home_cand["longitude"]) > 250.0
+                )
+            ],
+            key=lambda x: x["daySamples"],
+            default=None,
+        )
+        applied_zones = False
+        if auto_apply and (home_cand or work_cand):
+            next_zones: List[Dict[str, Any]] = []
+            if home_cand and home_cand["nightSamples"] >= 3:
+                next_zones.append({
+                    "id": "auto_home", "zone": "AT_HOME",
+                    "labelHi": "अभी घर पर हैं", "labelEn": "at home",
+                    "latitude": home_cand["latitude"], "longitude": home_cand["longitude"], "radiusMeters": 200,
+                })
+            if work_cand and work_cand["daySamples"] >= 3:
+                next_zones.append({
+                    "id": "auto_work", "zone": "AT_WORK",
+                    "labelHi": "अभी ऑफिस / जॉब पर हैं", "labelEn": "at work",
+                    "latitude": work_cand["latitude"], "longitude": work_cand["longitude"], "radiusMeters": 200,
+                })
+            if next_zones:
+                self.presence_zones = next_zones
+                self._save_persisted_state()
+                applied_zones = True
+
+        return {
+            "totalSamples": len(pts),
+            "nightSamples": night_samples,
+            "daySamples": day_samples,
+            "travelSamples": travel_samples,
+            "homeCandidate": home_cand,
+            "workCandidate": work_cand,
+            "clusters": serialized[:10],
+            "currentPresence": dict(self.owner_presence),
+            "appliedZones": applied_zones,
+        }
+
+    def get_tiered_presence(self, caller_category: Optional[str] = None) -> Dict[str, Any]:
+        cat = str(caller_category or "").upper()
+        trusted = ("FAMILY" in cat) or ("EMPLOYER" in cat) or ("OWNER" in cat) or (cat == "VIP")
+        updated_at = int(self.owner_presence.get("updatedAt") or 0)
+        fresh = updated_at > 0 and (int(time.time() * 1000) - updated_at) < 4 * 3600 * 1000
+        st = str(self.owner_presence.get("status") or "UNKNOWN")
+        if not trusted or not fresh or st == "UNKNOWN":
+            return {
+                "status": st if fresh else "UNKNOWN",
+                "shareLocationStatus": False,
+                "spokenGuidance": "PRIVACY RULE: Caller is external/unverified. NEVER disclose Aman Ji's home, work, or travel location. Only state Aman Ji is busy/unavailable and will call back.",
+                "updatedAt": updated_at,
+            }
+        return {
+            "status": st,
+            "shareLocationStatus": True,
+            "spokenGuidance": (
+                f"TRUSTED CALLER PRESENCE: You may tell this trusted caller ({cat}) that Aman Ji is "
+                f"'{self.owner_presence.get('labelHi')}' ({self.owner_presence.get('labelEn')}) and will call back shortly. "
+                "NEVER reveal raw GPS coordinates or street addresses."
+            ),
+            "updatedAt": updated_at,
+        }
 
     def add_scheduled_callback(
         self,
@@ -433,6 +716,25 @@ class CloudDeviceBridgeManager:
                 }
                 self._persist_call_record(record)
             print(f"[CloudBridge:{device_id}] Attached recording {rec_sid} ({tracks_summary})")
+        elif m_type in ("LOCATION_UPDATE", "PRESENCE_UPDATE"):
+            raw_loc = msg.get("location") if isinstance(msg.get("location"), dict) else msg
+            lat = raw_loc.get("latitude", raw_loc.get("lat"))
+            lng = raw_loc.get("longitude", raw_loc.get("lng", raw_loc.get("lon")))
+            spd = raw_loc.get("speedMps", raw_loc.get("speed"))
+            self.update_owner_presence(
+                status=msg.get("presenceStatus") or msg.get("status"),
+                label_hi=msg.get("labelHi") or msg.get("zoneLabel"),
+                label_en=msg.get("labelEn"),
+                latitude=float(lat) if isinstance(lat, (int, float)) else None,
+                longitude=float(lng) if isinstance(lng, (int, float)) else None,
+                speed_mps=float(spd) if isinstance(spd, (int, float)) else None,
+                source=f"cloud_ws_{m_type.lower()}",
+            )
+        elif m_type == "CONTACTS_SYNC":
+            contacts_list = msg.get("contacts")
+            if isinstance(contacts_list, list):
+                synced_n = self.upsert_synced_contacts(contacts_list)
+                print(f"[CloudBridge:{device_id}] Synced {synced_n} local device contacts")
         elif m_type == "CMD_RESULT":
             cmd_id = str(msg.get("commandId") or "")
             fut = self.pending_commands.pop(cmd_id, None)
@@ -546,6 +848,38 @@ class CloudDeviceBridgeManager:
                 )
             except Exception as err:
                 print(f"[CloudBridge] Transcript sync notice: {err}")
+            pc_base = (os.environ.get("PC_BRIDGE_BASE_URL") or "https://api.anshuka.in").strip().rstrip("/")
+            secret = get_device_bridge_secret()
+            if pc_base and secret:
+                try:
+                    requests.post(
+                        f"{pc_base}/api/cloud-bridge/execute-tool",
+                        headers={
+                            "Content-Type": "application/json",
+                            "x-device-bridge-secret": secret,
+                        },
+                        json={
+                            "toolName": "ingestCallEpisode",
+                            "args": {
+                                "episodeId": record.get("id"),
+                                "callerNumber": record.get("caller"),
+                                "channel": record.get("channel") or "cellular",
+                                "personaMode": "device_bridge",
+                                "endedAt": record.get("timestamp"),
+                                "durationSeconds": int(record.get("durationSeconds") or 0),
+                                "transcript": record.get("transcript") or [],
+                                "metadata": {
+                                    "deviceId": record.get("deviceId"),
+                                    "recordingSessionId": record.get("recordingSessionId"),
+                                    "audioTracks": record.get("audioTracks"),
+                                    "handledBy": record.get("handledBy") or "Render Cloud Runner",
+                                },
+                            },
+                        },
+                        timeout=6,
+                    )
+                except Exception as pc_err:
+                    print(f"[CloudBridge] PC relational memory sync notice: {pc_err}")
 
         try:
             loop = asyncio.get_running_loop()
@@ -590,6 +924,59 @@ class CloudDeviceBridgeManager:
         except Exception as err:
             self.pending_commands.pop(cmd_id, None)
             raise HTTPException(status_code=502, detail=str(err))
+
+    async def hangup_cellular(self, reason: str = "Call completed", target_device_id: Optional[str] = None) -> Dict[str, Any]:
+        """Ends any active cellular/SIM call via local WebSocket bridge or relays to PC_BRIDGE_BASE_URL."""
+        clean_reason = (reason or "Call completed").strip()
+        target_ids: List[str] = []
+        if target_device_id and target_device_id in self.device_sockets:
+            target_ids = [target_device_id]
+        else:
+            target_ids = list(self.device_sockets.keys())
+
+        if target_ids:
+            sent_count = 0
+            last_error: Optional[str] = None
+            for dev_id in target_ids:
+                try:
+                    resp = await self.send_command("END_CALL", {"reason": clean_reason}, dev_id, timeout_sec=8.0)
+                    if isinstance(resp, dict) and resp.get("ok") is False:
+                        last_error = str(resp.get("error") or "END_CALL rejected")
+                    else:
+                        sent_count += 1
+                except Exception as err:
+                    last_error = str(err)
+            if sent_count > 0:
+                return {"ok": True, "via": "cloud_ws_bridge", "count": sent_count}
+            if last_error:
+                print(f"[CloudDeviceBridge] Local END_CALL notice: {last_error}")
+
+        pc_base = (os.environ.get("PC_BRIDGE_BASE_URL") or "").strip().rstrip("/")
+        if not pc_base:
+            return {"ok": False, "via": "cloud_ws_bridge", "error": "No online device socket or PC_BRIDGE_BASE_URL configured"}
+
+        headers: Dict[str, str] = {"Content-Type": "application/json"}
+        secret = get_device_bridge_secret()
+        if secret:
+            headers["x-bridge-secret"] = secret
+        try:
+            resp = await asyncio.to_thread(
+                requests.post,
+                f"{pc_base}/api/telephony/device/hangup",
+                headers=headers,
+                json={"reason": clean_reason, "deviceId": target_device_id},
+                timeout=8.0,
+            )
+            data = {}
+            try:
+                data = resp.json()
+            except Exception:
+                pass
+            if resp.ok and isinstance(data, dict) and data.get("ok"):
+                return {"ok": True, "via": "pc_bridge_relay", "count": data.get("count")}
+            return {"ok": False, "via": "pc_bridge_relay", "error": f"HTTP {resp.status_code}"}
+        except Exception as relay_err:
+            return {"ok": False, "via": "pc_bridge_relay", "error": str(relay_err)}
 
 
 bridge_manager = CloudDeviceBridgeManager()
@@ -986,16 +1373,114 @@ async def telephony_exec(body: ExecBody):
     return {"success": True, "result": res}
 
 
+@telephony_router.post("/contacts/sync")
+async def telephony_contacts_sync(request: Request):
+    body = await request.json()
+    contacts = body.get("contacts") if isinstance(body, dict) else []
+    if not isinstance(contacts, list):
+        raise HTTPException(status_code=400, detail="contacts array required")
+    synced_count = bridge_manager.upsert_synced_contacts(contacts)
+    return {"success": True, "syncedCount": synced_count, "totalContacts": len(bridge_manager.synced_contacts)}
+
+
+@telephony_router.get("/contacts/lookup")
+async def telephony_contacts_lookup(phone: str = ""):
+    contact = bridge_manager.lookup_synced_contact(phone)
+    return {"success": True, "found": contact is not None, "contact": contact}
+
+
+@telephony_router.get("/presence")
+async def telephony_get_presence(category: str = ""):
+    return {"success": True, "presence": bridge_manager.get_tiered_presence(category)}
+
+
+@telephony_router.post("/presence")
+async def telephony_update_presence(request: Request):
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+    pres = bridge_manager.update_owner_presence(
+        status=body.get("status") or body.get("presenceStatus"),
+        label_hi=body.get("labelHi") or body.get("zoneLabel"),
+        label_en=body.get("labelEn"),
+        latitude=float(body["latitude"]) if isinstance(body.get("latitude"), (int, float)) else None,
+        longitude=float(body["longitude"]) if isinstance(body.get("longitude"), (int, float)) else None,
+        speed_mps=float(body["speedMps"]) if isinstance(body.get("speedMps"), (int, float)) else None,
+        source="http_presence",
+    )
+    return {"success": True, "presence": pres}
+
+
+@telephony_router.post("/presence/zones")
+async def telephony_set_presence_zones(request: Request):
+    body = await request.json()
+    zones = body.get("zones") if isinstance(body, dict) else []
+    if not isinstance(zones, list):
+        raise HTTPException(status_code=400, detail="zones array required")
+    bridge_manager.presence_zones = [z for z in zones if isinstance(z, dict)]
+    bridge_manager._save_persisted_state()
+    return {"success": True, "count": len(bridge_manager.presence_zones)}
+
+
+@telephony_router.get("/presence/patterns")
+async def telephony_presence_patterns(days: int = 14, autoApply: bool = False):
+    return {"success": True, **bridge_manager.analyze_location_patterns(days=days, auto_apply=autoApply)}
+
+
 @mobile_router.post("/ingest-event")
 async def mobile_ingest_event(request: Request):
     try:
         payload = await request.json()
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON payload")
+    raw = payload if isinstance(payload, dict) else {"raw": str(payload)}
+    evt_kind = str(raw.get("eventKind") or raw.get("type") or "system_alert").strip()
+    source_label_map = {
+        "website_visit": "🌐 वेबसाइट विज़िटर",
+        "website_chat": "💬 वेबसाइट चैट लीड",
+        "client_message": "📩 क्लाइंट संदेश",
+        "incoming_call": "📞 इनकमिंग कॉल",
+        "schedule_alarm": "⏰ शेड्यूल रिमाइंडर",
+        "social_post": "📣 सोशल मीडिया अपडेट",
+        "bank_truth": "💳 फाइनेंस अलर्ट",
+        "alert": "🔔 सिस्टम / कम्युनिकेशन अलर्ट",
+        "notification": "🔔 सिस्टम नोटिफिकेशन",
+    }
+    alert_source = str(raw.get("alertSource") or source_label_map.get(evt_kind, f"🔔 {evt_kind}")).strip()
+    resolved_title = str(
+        raw.get("title")
+        or raw.get("sender")
+        or raw.get("callerName")
+        or alert_source
+    ).strip()
+    resolved_summary = str(
+        raw.get("summary")
+        or raw.get("message")
+        or raw.get("body")
+        or raw.get("text")
+        or raw.get("reason")
+        or raw.get("purpose")
+        or f"{alert_source} ({evt_kind})"
+    ).strip()
+    resolved_body = str(
+        raw.get("detailedBody")
+        or raw.get("body")
+        or raw.get("message")
+        or resolved_summary
+    ).strip()
+
     item = {
         "id": f"evt_{int(time.time() * 1000)}_{secrets.token_hex(3)}",
         "receivedAt": datetime.now(timezone.utc).isoformat(),
-        **(payload if isinstance(payload, dict) else {"raw": payload}),
+        **raw,
+        "eventKind": evt_kind,
+        "alertSource": alert_source,
+        "priority": str(raw.get("priority") or "NORMAL").upper(),
+        "title": resolved_title,
+        "summary": resolved_summary,
+        "message": str(raw.get("message") or resolved_summary),
+        "body": str(raw.get("body") or resolved_body),
+        "detailedBody": resolved_body,
     }
     bridge_manager.truth_events.insert(0, item)
     del bridge_manager.truth_events[MAX_TRUTH_EVENTS:]
@@ -1007,6 +1492,13 @@ async def mobile_ingest_event(request: Request):
         "deliveredClients": delivered,
         "storedCount": len(bridge_manager.truth_events),
     }
+
+
+@mobile_router.get("/events")
+async def mobile_list_events(limit: int = 25):
+    safe_limit = max(1, min(100, int(limit or 25)))
+    events = bridge_manager.truth_events[:safe_limit]
+    return {"success": True, "count": len(events), "events": events}
 
 
 @mobile_router.get("/status")

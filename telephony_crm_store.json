@@ -1,0 +1,417 @@
+{
+  "contacts": {
+    "2652630555": {
+      "phoneNumber": "2652630555",
+      "displayName": "Matrix Comsec HQ",
+      "category": "HARDWARE_VENDOR_GSM_GATEWAY",
+      "organization": "Matrix Comsec HQ",
+      "relationship": "GSM / 4G VoLTE Gateway Distributor",
+      "email": "Inquiry@MatrixComSec.com",
+      "city": "Vadodara, Gujarat",
+      "summary": "Target: Lowest-cost 1-port Matrix Simado GFX11 4G / Setu VG compatible with 5G SIM + Delhi NCR testing/demo partner connect (Est. ₹7,500 – ₹9,600+). Ask for lowest 1-port price with Jio/Airtel 5G SIM VoLTE support + affordable prototype/testing/demo unit for Aman Tech Solutions (New Delhi).",
+      "lastCallDate": null,
+      "totalCallsCount": 0,
+      "calls": [],
+      "audioRecordings": [],
+      "pendingActionItems": [
+        "Confirm 5G SIM card (Jio/Airtel VoLTE LTE B3/B5/B40/B41) compatibility",
+        "Get lowest 1-port unit quote incl. GST & New Delhi delivery",
+        "Check demo/open-box/prototype testing unit or starter discount availability",
+        "Get direct WhatsApp number for technical datasheet & quotation"
+      ]
+    },
+    "3340618149": {
+      "phoneNumber": "3340618149",
+      "displayName": "Yeastar India Regional Office",
+      "category": "HARDWARE_VENDOR_GSM_GATEWAY",
+      "organization": "Yeastar India Regional Office",
+      "relationship": "GSM / 4G VoLTE Gateway Distributor",
+      "email": "sales@yeastar-india.com",
+      "city": "Kolkata / Pan-India",
+      "summary": "Target: Cheapest Yeastar 4G VoLTE GSM VoIP Gateway (TG100 / TG200 / TG400L) with 5G SIM VoLTE support (Est. ₹12,000 – ₹32,050+). Ask for lowest 1-port price with Jio/Airtel 5G SIM VoLTE support + affordable prototype/testing/demo unit for Aman Tech Solutions (New Delhi).",
+      "lastCallDate": null,
+      "totalCallsCount": 0,
+      "calls": [],
+      "audioRecordings": [],
+      "pendingActionItems": [
+        "Confirm 5G SIM card (Jio/Airtel VoLTE LTE B3/B5/B40/B41) compatibility",
+        "Get lowest 1-port unit quote incl. GST & New Delhi delivery",
+        "Check demo/open-box/prototype testing unit or starter discount availability",
+        "Get direct WhatsApp number for technical datasheet & quotation"
+      ]
+    },
+    "9311190888": {
+      "phoneNumber": "9311190888",
+      "displayName": "अनमोल जी / विक्रम सरकार",
+      "category": "ISP_VENDOR",
+      "organization": "स्थानीय ब्रॉडबैंड / वाई-फाई सेवा प्रदाता",
+      "relationship": "इंटरनेट वेंडर",
+      "summary": "घर के वाई-फाई राउटर का एडमिन पासवर्ड और PPPoE क्रेडेंशियल्स प्राप्त करना। 8 बार व्हाट्सएप पर फॉलो-अप किया गया था पर कोई उत्तर नहीं मिला।",
+      "lastCallDate": "2026-11-29T10:31:16.561Z",
+      "totalCallsCount": 5,
+      "calls": [
+        "call_1795948236850",
+        "call_1795948169205",
+        "call_1795948008446",
+        "call_1795947962096",
+        "call_1795939655220"
+      ],
+      "audioRecordings": [
+        "call_1795948236850.wav",
+        "call_1795948169205.wav",
+        "call_1795948008446.wav",
+        "call_1795947962096.wav",
+        "call_1795939655220.wav"
+      ],
+      "pendingActionItems": [
+        "राउटर एडमिन लॉगिन आईडी व पासवर्ड प्राप्त करना",
+        "PPPoE ब्रॉडबैंड यूजरनेम व पासवर्ड प्राप्त करना",
+        "स्टैटिक IP और पोर्ट 80/443 ओपनिंग की स्थिति जानना"
+      ]
+    },
+    "9871476086": {
+      "phoneNumber": "9871476086",
+      "displayName": "अमन कुमार जी (मालिक / व्यक्तिगत)",
+      "category": "OWNER_SELF",
+      "organization": "Aman Tech Solutions / anshuka.in",
+      "relationship": "संस्थापक एवं मुख्य नियंत्रक",
+      "summary": "अमन जी का व्यक्तिगत नंबर। इस नंबर से कॉल पर राहु AI को संपूर्ण अधिकार, लाइव ट्रांसक्रिप्शन, सीक्रेट विस्पर, और 3-तरफ़ा कॉन्फ्रेंस मर्जिंग की सुविधा उपलब्ध है।",
+      "lastCallDate": "2026-11-29T11:28:12.670Z",
+      "totalCallsCount": 8,
+      "calls": [
+        "call_1795951617049",
+        "call_1795935966185",
+        "call_1795935596445",
+        "call_1795935406808",
+        "call_1795934385090",
+        "call_1795934289860",
+        "call_1795881503933"
+      ],
+      "audioRecordings": [
+        "call_1795951617049.wav",
+        "call_1795935966185.wav",
+        "call_1795935596445.wav",
+        "call_1795935406808.wav",
+        "call_1795934385090.wav",
+        "call_1795934289860.wav"
+      ],
+      "pendingActionItems": [
+        "लाइव बातचीत व रियल-टाइम डेस्कटॉप ट्रांसक्रिप्शन का परीक्षण",
+        "3-वे कॉन्फ्रेंस कॉल मर्जिंग (अनमोल जी / 9311190888) का लाइव डेमो"
+      ]
+    },
+    "banking_rm": {
+      "phoneNumber": "बैंकिंग एग्जीक्यूटिव",
+      "displayName": "बैंकिंग रिलेशनशिप एग्जीक्यूटिव",
+      "category": "BANKING_RM",
+      "organization": "बैंकिंग एवं वित्तीय क्षेत्र",
+      "relationship": "वित्तीय सेवा अधिकारी",
+      "summary": "29 Nov को 48s की इनबाउंड कॉल आई। राहु AI ने नमस्ते बोलकर बात शुरू की और एग्जीक्यूटिव ने आवाज की पुष्टि की।",
+      "lastCallDate": "2026-11-29T04:35:24.289Z",
+      "totalCallsCount": 1,
+      "calls": [
+        "call_1795926876742"
+      ],
+      "audioRecordings": [
+        "call_1795926876742.wav"
+      ],
+      "pendingActionItems": []
+    },
+    "aman_kumar": {
+      "phoneNumber": "POCO C75 5G (मालिक)",
+      "displayName": "अमन कुमार (मालिक / कोर एडमिन)",
+      "category": "OWNER_SELF",
+      "organization": "Aman Tech Solution / anshuka.in",
+      "relationship": "सिस्टम ओनर एवं मास्टर",
+      "summary": "29 Nov को 106s की विस्तृत कॉल व परीक्षण। राहु AI ने मिशन, कॉल मर्जिंग, और स्वायत्त सहायता पर चर्चा की।",
+      "lastCallDate": "2026-11-29T04:00:47.656Z",
+      "totalCallsCount": 1,
+      "calls": [
+        "call_1795924847656"
+      ],
+      "audioRecordings": [],
+      "pendingActionItems": [
+        "कॉल मर्जिंग और 3-वे कॉन्फ्रेंसिंग का अंतिम सत्यापन",
+        "वाई-फाई प्रोवाइडर से क्रेडेंशियल्स प्राप्त करना"
+      ]
+    },
+    "incoming_cellular": {
+      "phoneNumber": "unknown_caller",
+      "displayName": "नया संपर्क",
+      "category": "UNKNOWN",
+      "organization": "अज्ञात",
+      "relationship": "सामान्य संपर्क",
+      "summary": "कॉल संपन्न: 4 सेकंड, 0 संवाद टर्न।",
+      "lastCallDate": "2026-12-03T02:46:17.322Z",
+      "totalCallsCount": 1,
+      "calls": [
+        "call_1796265974005"
+      ],
+      "audioRecordings": [
+        "call_1796265974005.wav"
+      ],
+      "pendingActionItems": []
+    },
+    "9999284312": {
+      "phoneNumber": "9999284312",
+      "displayName": "Cloud Infotech (Dinstar India National Distributor)",
+      "category": "HARDWARE_VENDOR_GSM_GATEWAY",
+      "organization": "Cloud Infotech (Dinstar India National Distributor)",
+      "relationship": "GSM / 4G VoLTE Gateway Distributor",
+      "email": "info@dinstarindia.in",
+      "city": "Noida, UP (Sector 63)",
+      "summary": "Target: Cheapest 1-port / 2-port Dinstar 4G VoLTE SIP Gateway (UC2000-VE / VA 4G VoLTE variant supporting Jio/Airtel 5G SIMs) (Est. ₹8,000 – ₹15,000 (1-port) / ₹20,000 – ₹35,000 (multi-port 4G VoLTE)). Ask for lowest 1-port price with Jio/Airtel 5G SIM VoLTE support + affordable prototype/testing/demo unit for Aman Tech Solutions (New Delhi).",
+      "lastCallDate": null,
+      "totalCallsCount": 0,
+      "calls": [],
+      "audioRecordings": [],
+      "pendingActionItems": [
+        "Confirm 5G SIM card (Jio/Airtel VoLTE LTE B3/B5/B40/B41) compatibility",
+        "Get lowest 1-port unit quote incl. GST & New Delhi delivery",
+        "Check demo/open-box/prototype testing unit or starter discount availability",
+        "Get direct WhatsApp number for technical datasheet & quotation"
+      ]
+    },
+    "9066677770": {
+      "phoneNumber": "9066677770",
+      "displayName": "DCNet Solutions / GSMGateway.in",
+      "category": "HARDWARE_VENDOR_GSM_GATEWAY",
+      "organization": "DCNet Solutions / GSMGateway.in",
+      "relationship": "GSM / 4G VoLTE Gateway Distributor",
+      "email": "info@gsmgateway.in",
+      "city": "Kalkaji, New Delhi",
+      "summary": "Target: Cheapest 1-port 4G VoLTE SIP GSM Gateway (GoIP-1 4G / Dinstar 4G VoLTE) compatible with Jio & Airtel 5G SIMs (Est. ₹6,500 – ₹14,000 (entry 1-port)). Ask for lowest 1-port price with Jio/Airtel 5G SIM VoLTE support + affordable prototype/testing/demo unit for Aman Tech Solutions (New Delhi).",
+      "lastCallDate": null,
+      "totalCallsCount": 0,
+      "calls": [],
+      "audioRecordings": [],
+      "pendingActionItems": [
+        "Confirm 5G SIM card (Jio/Airtel VoLTE LTE B3/B5/B40/B41) compatibility",
+        "Get lowest 1-port unit quote incl. GST & New Delhi delivery",
+        "Check demo/open-box/prototype testing unit or starter discount availability",
+        "Get direct WhatsApp number for technical datasheet & quotation"
+      ]
+    },
+    "7290000544": {
+      "phoneNumber": "7290000544",
+      "displayName": "Cohesive Technologies (Yeastar & Grandstream National Distributor)",
+      "category": "HARDWARE_VENDOR_GSM_GATEWAY",
+      "organization": "Cohesive Technologies (Yeastar & Grandstream National Distributor)",
+      "relationship": "GSM / 4G VoLTE Gateway Distributor",
+      "email": "info@cohesiveglobal.com",
+      "city": "Vaishali, Ghaziabad (Delhi NCR)",
+      "summary": "Target: Entry-level 1-port/2-port 4G VoLTE SIP Gateway (Yeastar TG 4G / Grandstream) compatible with Indian 5G SIMs (Est. ₹12,000 – ₹32,000). Ask for lowest 1-port price with Jio/Airtel 5G SIM VoLTE support + affordable prototype/testing/demo unit for Aman Tech Solutions (New Delhi).",
+      "lastCallDate": null,
+      "totalCallsCount": 0,
+      "calls": [],
+      "audioRecordings": [],
+      "pendingActionItems": [
+        "Confirm 5G SIM card (Jio/Airtel VoLTE LTE B3/B5/B40/B41) compatibility",
+        "Get lowest 1-port unit quote incl. GST & New Delhi delivery",
+        "Check demo/open-box/prototype testing unit or starter discount availability",
+        "Get direct WhatsApp number for technical datasheet & quotation"
+      ]
+    },
+    "9364002642": {
+      "phoneNumber": "9364002642",
+      "displayName": "Optima Technologies",
+      "category": "HARDWARE_VENDOR_GSM_GATEWAY",
+      "organization": "Optima Technologies",
+      "relationship": "GSM / 4G VoLTE Gateway Distributor",
+      "email": "info@optimatechnologies.in",
+      "city": "Bengaluru, Karnataka",
+      "summary": "Target: Lowest-price 1-port 4G VoLTE GSM VoIP Gateway compatible with Jio/Airtel 5G SIMs (Est. ₹10,000 – ₹30,000). Ask for lowest 1-port price with Jio/Airtel 5G SIM VoLTE support + affordable prototype/testing/demo unit for Aman Tech Solutions (New Delhi).",
+      "lastCallDate": null,
+      "totalCallsCount": 0,
+      "calls": [],
+      "audioRecordings": [],
+      "pendingActionItems": [
+        "Confirm 5G SIM card (Jio/Airtel VoLTE LTE B3/B5/B40/B41) compatibility",
+        "Get lowest 1-port unit quote incl. GST & New Delhi delivery",
+        "Check demo/open-box/prototype testing unit or starter discount availability",
+        "Get direct WhatsApp number for technical datasheet & quotation"
+      ]
+    },
+    "9930494553": {
+      "phoneNumber": "9930494553",
+      "displayName": "Acute Cybertele Solutions Pvt. Ltd.",
+      "category": "HARDWARE_VENDOR_GSM_GATEWAY",
+      "organization": "Acute Cybertele Solutions Pvt. Ltd.",
+      "relationship": "GSM / 4G VoLTE Gateway Distributor",
+      "email": "naushad@acutesolutions.in",
+      "city": "Mumbai, Maharashtra",
+      "summary": "Target: Dinstar 1-port / 2-port 4G VoLTE SIP Gateway supporting Jio/Airtel 5G SIMs + open-box/demo testing unit (Est. ₹15,000 – ₹38,000). Ask for lowest 1-port price with Jio/Airtel 5G SIM VoLTE support + affordable prototype/testing/demo unit for Aman Tech Solutions (New Delhi).",
+      "lastCallDate": null,
+      "totalCallsCount": 0,
+      "calls": [],
+      "audioRecordings": [],
+      "pendingActionItems": [
+        "Confirm 5G SIM card (Jio/Airtel VoLTE LTE B3/B5/B40/B41) compatibility",
+        "Get lowest 1-port unit quote incl. GST & New Delhi delivery",
+        "Check demo/open-box/prototype testing unit or starter discount availability",
+        "Get direct WhatsApp number for technical datasheet & quotation"
+      ]
+    },
+    "9894647723": {
+      "phoneNumber": "9894647723",
+      "displayName": "Sastha Technologies (Matrix Authorized Partner)",
+      "category": "HARDWARE_VENDOR_GSM_GATEWAY",
+      "organization": "Sastha Technologies (Matrix Authorized Partner)",
+      "relationship": "GSM / 4G VoLTE Gateway Distributor",
+      "email": "sales@sasthatechnologies.com",
+      "city": "Tamil Nadu / Pan-India",
+      "summary": "Target: Matrix Simado GFX11 4G VoLTE FCT & Setu VG lowest B2B / prototype testing price (5G SIM compatible) (Est. ₹7,500 – ₹9,600 (Simado GFX11 4G)). Ask for lowest 1-port price with Jio/Airtel 5G SIM VoLTE support + affordable prototype/testing/demo unit for Aman Tech Solutions (New Delhi).",
+      "lastCallDate": null,
+      "totalCallsCount": 0,
+      "calls": [],
+      "audioRecordings": [],
+      "pendingActionItems": [
+        "Confirm 5G SIM card (Jio/Airtel VoLTE LTE B3/B5/B40/B41) compatibility",
+        "Get lowest 1-port unit quote incl. GST & New Delhi delivery",
+        "Check demo/open-box/prototype testing unit or starter discount availability",
+        "Get direct WhatsApp number for technical datasheet & quotation"
+      ]
+    },
+    "9910430800": {
+      "phoneNumber": "9910430800",
+      "displayName": "Aegis Informatics Pvt. Ltd.",
+      "category": "HARDWARE_VENDOR_GSM_GATEWAY",
+      "organization": "Aegis Informatics Pvt. Ltd.",
+      "relationship": "GSM / 4G VoLTE Gateway Distributor",
+      "email": "marketing@aegisinformatics.com",
+      "city": "Noida, UP (Sector 59)",
+      "summary": "Target: Aegis XN520 1-port 4G VoLTE FCT Gateway (cheapest Jio/Airtel 5G SIM voice terminal) + SIP/USB integration options (Est. ₹5,000 – ₹6,500). Ask for lowest 1-port price with Jio/Airtel 5G SIM VoLTE support + affordable prototype/testing/demo unit for Aman Tech Solutions (New Delhi).",
+      "lastCallDate": null,
+      "totalCallsCount": 0,
+      "calls": [],
+      "audioRecordings": [],
+      "pendingActionItems": [
+        "Confirm 5G SIM card (Jio/Airtel VoLTE LTE B3/B5/B40/B41) compatibility",
+        "Get lowest 1-port unit quote incl. GST & New Delhi delivery",
+        "Check demo/open-box/prototype testing unit or starter discount availability",
+        "Get direct WhatsApp number for technical datasheet & quotation"
+      ]
+    },
+    "8285332564": {
+      "phoneNumber": "8285332564",
+      "displayName": "Copper Connections Ltd. (CCL)",
+      "category": "HARDWARE_VENDOR_GSM_GATEWAY",
+      "organization": "Copper Connections Ltd. (CCL)",
+      "relationship": "GSM / 4G VoLTE Gateway Distributor",
+      "email": "cclsalesccl@gmail.com",
+      "city": "Okhla Phase-I, New Delhi",
+      "summary": "Target: CCL FCT-GSM-DU 1-port 4G VoLTE FCT supporting Jio/Airtel 5G SIMs + Linux/PBX evaluation sample (Est. ₹3,500 – ₹4,500). Ask for lowest 1-port price with Jio/Airtel 5G SIM VoLTE support + affordable prototype/testing/demo unit for Aman Tech Solutions (New Delhi).",
+      "lastCallDate": null,
+      "totalCallsCount": 0,
+      "calls": [],
+      "audioRecordings": [],
+      "pendingActionItems": [
+        "Confirm 5G SIM card (Jio/Airtel VoLTE LTE B3/B5/B40/B41) compatibility",
+        "Get lowest 1-port unit quote incl. GST & New Delhi delivery",
+        "Check demo/open-box/prototype testing unit or starter discount availability",
+        "Get direct WhatsApp number for technical datasheet & quotation"
+      ]
+    },
+    "18002666123": {
+      "phoneNumber": "18002666123",
+      "displayName": "Robu.in (Macfos Pvt. Ltd.)",
+      "category": "HARDWARE_VENDOR_GSM_GATEWAY",
+      "organization": "Robu.in (Macfos Pvt. Ltd.)",
+      "relationship": "GSM / 4G VoLTE Gateway Distributor",
+      "email": "info@robu.in",
+      "city": "Pune, Maharashtra",
+      "summary": "Target: 7Semi Quectel EC200U LTE 4G USB-C Modem / SIM7600G-H USB Dongle with Jio/Airtel 5G SIM VoLTE voice on Linux (Est. ₹2,401 (EC200U USB-C) – ₹8,500 (SIM7600G-H)). Ask for lowest 1-port price with Jio/Airtel 5G SIM VoLTE support + affordable prototype/testing/demo unit for Aman Tech Solutions (New Delhi).",
+      "lastCallDate": null,
+      "totalCallsCount": 0,
+      "calls": [],
+      "audioRecordings": [],
+      "pendingActionItems": [
+        "Confirm 5G SIM card (Jio/Airtel VoLTE LTE B3/B5/B40/B41) compatibility",
+        "Get lowest 1-port unit quote incl. GST & New Delhi delivery",
+        "Check demo/open-box/prototype testing unit or starter discount availability",
+        "Get direct WhatsApp number for technical datasheet & quotation"
+      ]
+    },
+    "8655821346": {
+      "phoneNumber": "8655821346",
+      "displayName": "Evelta Electronics Pvt. Ltd.",
+      "category": "HARDWARE_VENDOR_GSM_GATEWAY",
+      "organization": "Evelta Electronics Pvt. Ltd.",
+      "relationship": "GSM / 4G VoLTE Gateway Distributor",
+      "email": "sales@evelta.com",
+      "city": "Navi Mumbai, Maharashtra",
+      "summary": "Target: Quectel EC200U-CN / EC25-E 4G VoLTE modules + USB evaluation kits for Linux voice calling with 5G SIMs (Est. ₹1,350 – ₹3,500). Ask for lowest 1-port price with Jio/Airtel 5G SIM VoLTE support + affordable prototype/testing/demo unit for Aman Tech Solutions (New Delhi).",
+      "lastCallDate": null,
+      "totalCallsCount": 0,
+      "calls": [],
+      "audioRecordings": [],
+      "pendingActionItems": [
+        "Confirm 5G SIM card (Jio/Airtel VoLTE LTE B3/B5/B40/B41) compatibility",
+        "Get lowest 1-port unit quote incl. GST & New Delhi delivery",
+        "Check demo/open-box/prototype testing unit or starter discount availability",
+        "Get direct WhatsApp number for technical datasheet & quotation"
+      ]
+    },
+    "9811050300": {
+      "phoneNumber": "9811050300",
+      "displayName": "मनोज दुआ जी (Manoj Dua Ji)",
+      "category": "EMPLOYER_VIP",
+      "organization": "Workplace / Employer (Aman Ji's Sir / Guruji)",
+      "relationship": "सर / गुरुजी (Employer — जिनके यहाँ अमन जी काम करते हैं)",
+      "summary": "मनोज दुआ जी, अमन कुमार जी के सर और गुरुजी हैं (जहाँ अमन जी कार्यरत हैं)। कॉल उठते ही अत्यंत सम्मान से 'नमस्ते मनोज सर / दुआ जी' कहकर अभिवादन करें। कभी भी इनका नाम या पहचान न पूछें और न ही इन्हें होल्ड पर रखें। स्पष्ट बताएं कि अमन जी अभी थोड़ा व्यस्त हैं या कॉल नहीं उठा पा रहे हैं और फ्री होते ही वापस कॉल करेंगे; विनम्रता से पूछें कि क्या ऑफिस, आधार/फोटोशॉप या किसी काम से जुड़ा कोई जरूरी संदेश या समय बताना है।",
+      "lastCallDate": "2026-12-15T14:43:10.366Z",
+      "totalCallsCount": 7,
+      "calls": [
+        "callrec_20261215_201249_9229_050300",
+        "callrec_20261215_201214_4333_050300",
+        "sr_mxlct1f3_0b1lf"
+      ],
+      "audioRecordings": [],
+      "pendingActionItems": [
+        "अमन जी को तुरंत सूचित करना कि मनोज दुआ सर का कॉल आया था",
+        "यदि किसी कार्य, समय या अपॉइंटमेंट का संदेश हो तो नोट कर लेना"
+      ]
+    },
+    "9289029129": {
+      "phoneNumber": "9289029129",
+      "displayName": "दिनेश कुमार जी (पिताजी / Father)",
+      "category": "FAMILY_FATHER",
+      "organization": "Family",
+      "relationship": "पिताजी (Father — Dinesh Kumar)",
+      "summary": "दिनेश कुमार जी, अमन कुमार जी के पिताजी हैं। कॉल उठते ही आदरपूर्वक 'नमस्ते पापा जी' या 'नमस्ते दिनेश जी' कहकर बात करें। कभी भी उनका नाम या परिचय न पूछें और न ही 'कृपया लाइन पर बने रहें' बोलकर होल्ड कराएं। स्पष्ट बताएं कि अमन जी अभी व्यस्त हैं और थोड़ी देर में आपको कॉल बैक करेंगे; प्यार से पूछें कि क्या घर या परिवार से जुड़ा कोई जरूरी संदेश देना है।",
+      "lastCallDate": "2026-12-15T05:34:50.580Z",
+      "totalCallsCount": 8,
+      "calls": [
+        "callrec_20261215_110047_7659_029129",
+        "callrec_20261215_091558_8903_029129",
+        "callrec_20261215_071232_2787_029129"
+      ],
+      "audioRecordings": [],
+      "pendingActionItems": [
+        "अमन जी को तुरंत पिताजी (दिनेश कुमार जी) के कॉल की सूचना देना"
+      ]
+    },
+    "9818904984": {
+      "phoneNumber": "9818904984",
+      "displayName": "Mahendra Sharma (Aegis Informatics Pvt. Ltd.)",
+      "category": "HARDWARE_VENDOR_GSM_GATEWAY",
+      "organization": "Aegis Informatics Pvt. Ltd.",
+      "relationship": "GSM / 4G VoLTE Gateway Vendor Contact",
+      "email": "marketing@aegisinformatics.com",
+      "city": "Noida, UP (Sector 59)",
+      "summary": "Mahendra Sharma calling regarding Aman Tech Solutions' email inquiry for Aegis XN520 1-port 4G VoLTE FCT Gateway (cheapest Jio/Airtel 5G SIM voice terminal) + SIP/USB integration options (Est. ₹5,000 – ₹6,500). Proactively collect lowest unit price incl. GST & New Delhi delivery, Jio/Airtel 5G SIM VoLTE compatibility, demo/prototype unit availability, and best callback time / WhatsApp number.",
+      "lastCallDate": "2026-12-15T05:05:45.966Z",
+      "totalCallsCount": 1,
+      "calls": [
+        "callrec_20261215_103320_497_904984"
+      ],
+      "audioRecordings": [],
+      "pendingActionItems": [
+        "Confirm 5G SIM card (Jio/Airtel VoLTE LTE B3/B5/B40/B41) compatibility",
+        "Get lowest 1-port XN520 unit quote incl. GST & New Delhi delivery",
+        "Check demo/open-box/prototype testing unit or starter discount availability",
+        "Get direct WhatsApp number & preferred callback time for Aman Ji"
+      ]
+    }
+  }
+}

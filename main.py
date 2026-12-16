@@ -14,6 +14,7 @@ Aman Tech Solutions (ATS Platform) & EtherComm Sovereign Content Engine
 """
 
 import os
+import re
 import gc
 import json
 import time
@@ -93,7 +94,7 @@ class TriggerRequest(BaseModel):
     timeTaken: Optional[str] = None
     providedScript: Optional[Dict[str, Any]] = None
     platforms: Optional[List[str]] = ["youtube", "facebook", "instagram"]
-    privacyStatus: Optional[str] = "unlisted"
+    privacyStatus: Optional[str] = "public"
     voicePersona: Optional[str] = "Puck"
 
 def get_font_hi(size, bold=False):
@@ -695,7 +696,8 @@ def get_youtube_token():
         return res.json().get("access_token")
     return None
 
-def upload_youtube_video(token, mp4_path, title, description, tags, privacy="unlisted"):
+def upload_youtube_video(token, mp4_path, title, description, tags, privacy="public"):
+    requested_privacy = (privacy or "public").strip().lower()
     metadata = {
         "snippet": {
             "title": title,
@@ -704,7 +706,7 @@ def upload_youtube_video(token, mp4_path, title, description, tags, privacy="unl
             "categoryId": "28"
         },
         "status": {
-            "privacyStatus": privacy,
+            "privacyStatus": requested_privacy,
             "selfDeclaredMadeForKids": False
         }
     }
@@ -739,7 +741,136 @@ def upload_youtube_video(token, mp4_path, title, description, tags, privacy="unl
         raise RuntimeError(f"YouTube upload transfer failed: {upload_res.text}")
     data = upload_res.json()
     vid = data.get("id")
-    return {"videoId": vid, "url": f"https://youtube.com/watch?v={vid}"}
+    actual_privacy = ((data.get("status") or {}).get("privacyStatus")) or requested_privacy
+    locked_private = requested_privacy != "private" and actual_privacy == "private"
+    out = {
+        "videoId": vid,
+        "url": f"https://youtube.com/watch?v={vid}",
+        "requestedPrivacyStatus": requested_privacy,
+        "actualPrivacyStatus": actual_privacy,
+        "lockedPrivateByUnverifiedApi": locked_private,
+    }
+    if locked_private:
+        out["warning"] = (
+            "YouTube API forced this upload to 'private' because the Google Cloud OAuth project "
+            "has not yet passed YouTube API Compliance Audit."
+        )
+    return out
+
+
+def fetch_youtube_direct_updates(limit: int = 5) -> Dict[str, Any]:
+    token = get_youtube_token()
+    if not token:
+        pc_res = execute_pc_bridge_tool("getYouTubeUpdates", {"limit": limit}, timeout_sec=10.0)
+        if pc_res:
+            return pc_res
+        return {"success": False, "error": "YouTube OAuth token missing/expired on Cloud Runner and PC bridge."}
+    safe_limit = max(1, min(10, int(limit or 5)))
+    try:
+        s_res = requests.get(
+            "https://www.googleapis.com/youtube/v3/search",
+            params={"part": "snippet", "forMine": "true", "type": "video", "maxResults": safe_limit, "order": "date"},
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=10,
+        )
+        if not s_res.ok:
+            return {"success": False, "error": f"YouTube search HTTP {s_res.status_code}: {s_res.text[:200]}"}
+        ids = [it.get("id", {}).get("videoId") for it in (s_res.json().get("items") or []) if it.get("id", {}).get("videoId")]
+        if not ids:
+            return {"success": True, "count": 0, "videos": []}
+        v_res = requests.get(
+            "https://www.googleapis.com/youtube/v3/videos",
+            params={"part": "snippet,status,statistics", "id": ",".join(ids)},
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=10,
+        )
+        videos = []
+        for it in (v_res.json().get("items") or []):
+            vid = it.get("id")
+            comments = []
+            try:
+                c_res = requests.get(
+                    "https://www.googleapis.com/youtube/v3/commentThreads",
+                    params={"part": "snippet", "videoId": vid, "maxResults": 8, "order": "time"},
+                    headers={"Authorization": f"Bearer {token}"},
+                    timeout=8,
+                )
+                if c_res.ok:
+                    for c in (c_res.json().get("items") or []):
+                        snip = ((c.get("snippet") or {}).get("topLevelComment") or {}).get("snippet") or {}
+                        comments.append({
+                            "commentId": c.get("id"),
+                            "author": snip.get("authorDisplayName") or "Viewer",
+                            "text": snip.get("textOriginal") or "",
+                            "publishedAt": snip.get("publishedAt") or "",
+                            "replyCount": (c.get("snippet") or {}).get("totalReplyCount") or 0,
+                        })
+            except Exception:
+                pass
+            videos.append({
+                "id": vid,
+                "title": (it.get("snippet") or {}).get("title") or "Video",
+                "privacyStatus": (it.get("status") or {}).get("privacyStatus") or "unknown",
+                "viewCount": (it.get("statistics") or {}).get("viewCount") or "0",
+                "commentCount": (it.get("statistics") or {}).get("commentCount") or "0",
+                "url": f"https://youtube.com/watch?v={vid}",
+                "comments": comments,
+            })
+        return {"success": True, "count": len(videos), "videos": videos}
+    except Exception as err:
+        return {"success": False, "error": str(err)}
+
+
+def reply_youtube_direct_comment(comment_id: str, message: str) -> Dict[str, Any]:
+    token = get_youtube_token()
+    if not token:
+        pc_res = execute_pc_bridge_tool("replyToYouTubeComment", {"commentId": comment_id, "message": message}, timeout_sec=10.0)
+        if pc_res:
+            return pc_res
+        return {"success": False, "error": "YouTube OAuth token missing/expired."}
+    try:
+        r = requests.post(
+            "https://www.googleapis.com/youtube/v3/comments?part=snippet",
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            json={"snippet": {"parentId": comment_id, "textOriginal": message}},
+            timeout=10,
+        )
+        if not r.ok:
+            return {"success": False, "statusCode": r.status_code, "error": r.text[:220]}
+        return {"success": True, "commentId": r.json().get("id"), "message": "Reply posted on YouTube."}
+    except Exception as err:
+        return {"success": False, "error": str(err)}
+
+
+def update_youtube_direct_privacy(video_id: str, privacy_status: str = "public") -> Dict[str, Any]:
+    req_priv = (privacy_status or "public").strip().lower()
+    token = get_youtube_token()
+    if not token:
+        pc_res = execute_pc_bridge_tool("setYouTubeVideoPrivacy", {"videoId": video_id, "privacyStatus": req_priv}, timeout_sec=10.0)
+        if pc_res:
+            return pc_res
+        return {"success": False, "error": "YouTube OAuth token missing/expired."}
+    try:
+        r = requests.put(
+            "https://www.googleapis.com/youtube/v3/videos?part=status",
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            json={"id": video_id, "status": {"privacyStatus": req_priv, "selfDeclaredMadeForKids": False}},
+            timeout=10,
+        )
+        if not r.ok:
+            return {"success": False, "statusCode": r.status_code, "error": r.text[:220]}
+        actual = ((r.json().get("status") or {}).get("privacyStatus")) or req_priv
+        locked = req_priv != "private" and actual == "private"
+        return {
+            "success": True,
+            "videoId": video_id,
+            "requestedPrivacyStatus": req_priv,
+            "actualPrivacyStatus": actual,
+            "lockedPrivateByUnverifiedApi": locked,
+            **({"warning": "YouTube kept this video 'private' due to Unverified API Project audit restriction."} if locked else {}),
+        }
+    except Exception as err:
+        return {"success": False, "error": str(err)}
 
 def publish_facebook_video(page_token, page_id, mp4_path, title, description):
     with open(mp4_path, "rb") as f:
@@ -1255,13 +1386,16 @@ def execute_broadcast_pipeline(req: TriggerRequest):
                         script["title"],
                         f"{script['dialogue']}\n\n{script.get('socialCaption', '')}\n\nआधिकारिक मंच: https://anshuka.in\nअमन टेक सॉल्यूशंस (ATS Platform) | निर्माण की जीवंत दास्तान",
                         script.get("tags", []),
-                        req.privacyStatus or "unlisted"
+                        req.privacyStatus or "public"
                     )
                     publish_results.append({
                         "platform": "youtube",
                         "success": True,
                         "targetId": yt_res["videoId"],
-                        "url": yt_res["url"]
+                        "url": yt_res["url"],
+                        "actualPrivacyStatus": yt_res.get("actualPrivacyStatus"),
+                        "lockedPrivateByUnverifiedApi": yt_res.get("lockedPrivateByUnverifiedApi", False),
+                        **({"warning": yt_res["warning"]} if yt_res.get("warning") else {})
                     })
                 except Exception as e:
                     publish_results.append({
@@ -1597,6 +1731,369 @@ def execute_pc_bridge_tool(tool_name: str, args: Optional[Dict[str, Any]] = None
     return None
 
 
+_CRM_CACHE: Dict[str, Any] = {"mtime": 0.0, "contacts": {}}
+_CLOUD_TRANSCRIPTS_CACHE: Dict[str, Any] = {"fetched_at": 0.0, "calls": []}
+_LEARNED_MEMORY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "learned_caller_memory.json")
+_LEARNED_MEMORY_TMP = "/tmp/rahu_learned_caller_memory.json"
+_LEARNED_MEMORY_LOCK = threading.Lock()
+_LEARNED_MEMORY_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+def _normalize_last10(phone: str) -> str:
+    digits = "".join(ch for ch in str(phone or "") if ch.isdigit())
+    return digits[-10:] if len(digits) >= 10 else digits
+
+
+def _load_learned_memory() -> Dict[str, Dict[str, Any]]:
+    with _LEARNED_MEMORY_LOCK:
+        merged: Dict[str, Dict[str, Any]] = {}
+        for path in (_LEARNED_MEMORY_FILE, _LEARNED_MEMORY_TMP):
+            if os.path.exists(path):
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    if isinstance(data, dict):
+                        for k, v in data.items():
+                            if isinstance(v, dict):
+                                prev = merged.get(k) or {}
+                                if int(v.get("updatedAt") or 0) >= int(prev.get("updatedAt") or 0):
+                                    merged[k] = v
+                except Exception:
+                    pass
+        for k, v in _LEARNED_MEMORY_CACHE.items():
+            prev = merged.get(k) or {}
+            if int(v.get("updatedAt") or 0) >= int(prev.get("updatedAt") or 0):
+                merged[k] = v
+        _LEARNED_MEMORY_CACHE.update(merged)
+        return dict(_LEARNED_MEMORY_CACHE)
+
+
+def _save_learned_memory_entry(
+    caller_number: str = "",
+    caller_name: str = "",
+    relationship: str = "",
+    category: str = "",
+    summary: str = "",
+    fact_key: str = "",
+    fact_value: str = "",
+    pending_followup: str = "",
+) -> Optional[Dict[str, Any]]:
+    last10 = _normalize_last10(caller_number)
+    clean_name = str(caller_name or "").strip()
+    key = last10 or (f"name:{clean_name.lower()}" if clean_name else "")
+    if not key:
+        return None
+    with _LEARNED_MEMORY_LOCK:
+        mem = _load_learned_memory()
+        existing = dict(mem.get(key) or {})
+        if clean_name and not _is_generic_caller_label(clean_name):
+            existing["displayName"] = clean_name
+        if caller_number:
+            existing["phoneNumber"] = str(caller_number).strip()
+        if relationship:
+            existing["relationship"] = str(relationship).strip()
+        if category:
+            existing["category"] = str(category).strip()
+        if summary:
+            existing["summary"] = str(summary).strip()
+        facts = dict(existing.get("facts") or {})
+        if fact_key and fact_value:
+            facts[str(fact_key).strip()] = str(fact_value).strip()
+        if facts:
+            existing["facts"] = facts
+        pending = list(existing.get("pendingActionItems") or [])
+        if pending_followup and str(pending_followup).strip() not in pending:
+            pending.append(str(pending_followup).strip())
+        if pending:
+            existing["pendingActionItems"] = pending[-5:]
+        existing["updatedAt"] = int(time.time() * 1000)
+        mem[key] = existing
+        _LEARNED_MEMORY_CACHE[key] = existing
+        for path in (_LEARNED_MEMORY_TMP, _LEARNED_MEMORY_FILE):
+            try:
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(mem, f, ensure_ascii=False, indent=2)
+            except Exception:
+                pass
+        return existing
+
+
+def _lookup_learned_memory(caller_number: str) -> Optional[Dict[str, Any]]:
+    last10 = _normalize_last10(caller_number)
+    if not last10:
+        return None
+    mem = _load_learned_memory()
+    return mem.get(last10)
+
+
+_NON_PERSON_NAME_TOKENS = {
+    "तेरे", "मेरे", "तुम्हारे", "हमारे", "आप", "आपको", "आपसे", "आपका", "आपकी",
+    "मैं", "हम", "वह", "यह", "कि", "तो", "भी", "ही", "नहीं", "हाँ", "जी",
+    "फोन", "फ़ोन", "नंबर", "कॉल", "बात", "देख", "सुन", "बोल", "रहा", "रही",
+    "हूँ", "हूं", "याद", "रखना", "रखिएगा", "रखिए", "मुझे", "मेरा", "नाम", "इसको", "है", "हैं",
+    "yaad", "rakhna", "remember", "mujhe", "mera", "naam", "isko", "hai", "hun", "hu", "hoon",
+    "caller", "user", "sir", "madam", "hello", "yes", "no", "ok", "okay", "unknown",
+}
+
+
+def _is_generic_caller_label(name: str) -> bool:
+    clean = str(name or "").strip().lower()
+    if not clean or clean in ("unknown", "unidentified caller", "कॉल", "call", "caller", "user", "anonymous", "private number"):
+        return True
+    if re.match(r"^\+?[\d\s-]{6,}$", clean):
+        return True
+    tokens = [t for t in clean.split() if t]
+    if not tokens or len(tokens) > 4:
+        return True
+    if any(t in _NON_PERSON_NAME_TOKENS for t in tokens):
+        return True
+    return False
+
+
+def _extract_name_from_transcript_turns(turns: List[Dict[str, Any]]) -> str:
+    patterns = [
+        re.compile(r"(?:mera naam|my name is|remember me as|call me|this is|this side|i am|i'm)\s+([A-Za-z\u0900-\u097F]{2,20}(?:\s+[A-Za-z\u0900-\u097F]{2,20})?)", re.IGNORECASE),
+        re.compile(r"\b([A-Za-z\u0900-\u097F]{2,20}(?:\s+[A-Za-z\u0900-\u097F]{2,20})?)\s+(?:mera naam|naam hai|मेरा नाम)\s*(?:hai|है)?", re.IGNORECASE),
+        re.compile(r"मेरा नाम\s+([^\s,।?!]{2,20}(?:\s+[^\s,।?!]{2,20})?)\s+(?:है|हैं)", re.IGNORECASE),
+        re.compile(r"मैं\s+([^\s,।?!]{2,20}(?:\s+[^\s,।?!]{2,20})?)\s+(?:बात कर रहा|बात कर रही|बोल रहा|बोल रही|हूँ|हूं)", re.IGNORECASE),
+    ]
+    for t in turns:
+        if not isinstance(t, dict):
+            continue
+        sp = str(t.get("speaker") or "").lower()
+        if sp not in ("caller", "user", "client"):
+            continue
+        line = re.sub(r"\s+", " ", str(t.get("text") or "")).strip()
+        if not line:
+            continue
+        for pat in patterns:
+            m = pat.search(line)
+            if m and m.group(1) and not _is_generic_caller_label(m.group(1)):
+                return m.group(1).strip()
+    return ""
+
+
+def _load_local_crm_contacts() -> Dict[str, Any]:
+    candidates = [
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "telephony_crm_store.json"),
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "telephony_crm_store.json"),
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                mt = os.path.getmtime(path)
+                if _CRM_CACHE.get("path") == path and _CRM_CACHE.get("mtime") == mt:
+                    return _CRM_CACHE.get("contacts") or {}
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                contacts = data.get("contacts") or {}
+                _CRM_CACHE.update({"path": path, "mtime": mt, "contacts": contacts})
+                return contacts
+            except Exception as err:
+                print(f"[CloudRunner CRM] Load warning ({path}): {err}")
+    return {}
+
+
+def _lookup_local_crm_contact(caller_number: str) -> Optional[Dict[str, Any]]:
+    last10 = _normalize_last10(caller_number)
+    if not last10:
+        return None
+    contacts = _load_local_crm_contacts()
+    for key, val in contacts.items():
+        if not isinstance(val, dict):
+            continue
+        k10 = _normalize_last10(key)
+        p10 = _normalize_last10(str(val.get("phoneNumber") or ""))
+        if (k10 and k10 == last10) or (p10 and p10 == last10):
+            return val
+    return None
+
+
+def _fetch_recent_cloud_calls_for_caller(caller_number: str) -> List[Dict[str, Any]]:
+    last10 = _normalize_last10(caller_number)
+    if not last10:
+        return []
+    matches: List[Dict[str, Any]] = []
+    # 1. Check in-memory bridge_manager.recent_call_logs first
+    for c in getattr(bridge_manager, "recent_call_logs", [])[:30]:
+        if isinstance(c, dict) and _normalize_last10(str(c.get("caller") or "")) == last10:
+            matches.append({
+                "timestamp": c.get("timestamp"),
+                "durationSeconds": c.get("durationSeconds"),
+                "transcript": c.get("transcript") or [],
+            })
+    if len(matches) >= 3:
+        return matches[:3]
+
+    # 2. Check cached https://anshuka.in/api/telephony/transcripts (60s TTL)
+    now = time.time()
+    if now - float(_CLOUD_TRANSCRIPTS_CACHE.get("fetched_at") or 0.0) > 60.0:
+        try:
+            r = requests.get("https://anshuka.in/api/telephony/transcripts", timeout=1.8)
+            if r.ok:
+                _CLOUD_TRANSCRIPTS_CACHE["calls"] = r.json().get("calls") or []
+                _CLOUD_TRANSCRIPTS_CACHE["fetched_at"] = now
+        except Exception:
+            _CLOUD_TRANSCRIPTS_CACHE["fetched_at"] = now
+    for c in (_CLOUD_TRANSCRIPTS_CACHE.get("calls") or []):
+        if not isinstance(c, dict):
+            continue
+        if _normalize_last10(str(c.get("caller_number") or "")) != last10:
+            continue
+        raw_tr = c.get("transcripts_json")
+        turns = []
+        if isinstance(raw_tr, str) and raw_tr.strip().startswith("["):
+            try:
+                turns = json.loads(raw_tr)
+            except Exception:
+                turns = []
+        elif isinstance(raw_tr, list):
+            turns = raw_tr
+        if turns:
+            matches.append({
+                "timestamp": c.get("created_at"),
+                "durationSeconds": c.get("duration_seconds"),
+                "transcript": turns[-4:],
+            })
+        if len(matches) >= 3:
+            break
+    return matches[:3]
+
+
+def resolve_in_call_caller_context(caller_number: str, persona_mode: str = "in_call_attendant") -> Dict[str, Any]:
+    """Resolves caller identity across CRM store, Learned Caller Memory, Synced Android Contacts, Home PC (Google Contacts + Relational Memory), Cloud transcripts, and Tiered Presence."""
+    clean_caller = str(caller_number or "").strip()
+    local_crm = _lookup_local_crm_contact(clean_caller)
+    learned_mem = _lookup_learned_memory(clean_caller)
+    synced_phone_contact = bridge_manager.lookup_synced_contact(clean_caller)
+    pc_ctx = None
+    if clean_caller and clean_caller.lower() not in ("unknown", "aman kumar", "कॉल"):
+        pc_ctx = execute_pc_bridge_tool(
+            "resolveCallerContext",
+            {"callerNumber": clean_caller, "personaMode": persona_mode},
+            timeout_sec=2.5,
+        )
+
+    display_name = ""
+    relationship = ""
+    category = ""
+    organization = ""
+    email = ""
+    summary = ""
+    pending_items: List[str] = []
+    working_memory_block = ""
+
+    if isinstance(pc_ctx, dict) and pc_ctx.get("found"):
+        display_name = str(pc_ctx.get("displayName") or "").strip()
+        relationship = str(pc_ctx.get("relationship") or "").strip()
+        category = str(pc_ctx.get("category") or "").strip()
+        organization = str(pc_ctx.get("organization") or "").strip()
+        email = str(pc_ctx.get("email") or "").strip()
+        summary = str(pc_ctx.get("summary") or "").strip()
+        pending_items = list(pc_ctx.get("pendingActionItems") or [])
+        working_memory_block = str(pc_ctx.get("workingMemoryBlock") or "").strip()
+
+    if isinstance(learned_mem, dict):
+        if (not display_name or _is_generic_caller_label(display_name)) and learned_mem.get("displayName"):
+            display_name = str(learned_mem.get("displayName") or "").strip()
+        relationship = relationship or str(learned_mem.get("relationship") or "").strip()
+        category = category or str(learned_mem.get("category") or "").strip()
+        if not summary and learned_mem.get("summary"):
+            summary = str(learned_mem.get("summary") or "").strip()
+        for item in (learned_mem.get("pendingActionItems") or []):
+            if item and item not in pending_items:
+                pending_items.append(item)
+
+    if isinstance(synced_phone_contact, dict):
+        if not display_name or _is_generic_caller_label(display_name):
+            display_name = str(synced_phone_contact.get("name") or "").strip() or display_name
+        relationship = relationship or str(synced_phone_contact.get("relationship") or "").strip()
+        category = category or str(synced_phone_contact.get("category") or "").strip()
+        organization = organization or str(synced_phone_contact.get("organization") or "").strip()
+        email = email or str(synced_phone_contact.get("email") or "").strip()
+
+    if isinstance(local_crm, dict):
+        if not display_name or _is_generic_caller_label(display_name):
+            display_name = str(local_crm.get("displayName") or "").strip() or display_name
+        relationship = relationship or str(local_crm.get("relationship") or "").strip()
+        category = category or str(local_crm.get("category") or "").strip()
+        organization = organization or str(local_crm.get("organization") or "").strip()
+        email = email or str(local_crm.get("email") or "").strip()
+        if local_crm.get("summary"):
+            summary = str(local_crm.get("summary")).strip()
+        if local_crm.get("pendingActionItems") and not pending_items:
+            pending_items = list(local_crm.get("pendingActionItems") or [])
+
+    presence_ctx = bridge_manager.get_tiered_presence(category)
+    if (not presence_ctx.get("updatedAt")) and isinstance(pc_ctx, dict) and isinstance(pc_ctx.get("presenceContext"), dict):
+        presence_ctx = pc_ctx["presenceContext"]
+
+    recent_calls = _fetch_recent_cloud_calls_for_caller(clean_caller)
+    if (not display_name or _is_generic_caller_label(display_name)) and recent_calls:
+        for rc in recent_calls:
+            extracted_name = _extract_name_from_transcript_turns(rc.get("transcript") or [])
+            if extracted_name:
+                display_name = extracted_name
+                break
+
+    found = bool(display_name or local_crm or learned_mem or synced_phone_contact or (isinstance(pc_ctx, dict) and pc_ctx.get("found")) or recent_calls)
+
+    lines: List[str] = []
+    if found:
+        lines.append(f"[CALLER IDENTITY & CONTEXT FOR {clean_caller}]")
+        if display_name and not _is_generic_caller_label(display_name):
+            lines.append(f"- Recognized Contact Name: {display_name} (RECOGNIZED REPEAT CALLER — DO NOT ask their name!)")
+        if relationship:
+            lines.append(f"- Relationship / Role: {relationship}")
+        if category:
+            lines.append(f"- Category: {category}")
+        if organization:
+            lines.append(f"- Organization: {organization}")
+        if email:
+            lines.append(f"- Email: {email}")
+        if summary:
+            lines.append(f"- Context & Handling Guidance: {summary}")
+        if isinstance(learned_mem, dict) and isinstance(learned_mem.get("facts"), dict) and learned_mem["facts"]:
+            lines.append("- Saved Facts:")
+            for fk, fv in list(learned_mem["facts"].items())[:6]:
+                lines.append(f"  * {fk}: {fv}")
+        if pending_items:
+            lines.append("- Key Information / Questions To Ask Proactively:")
+            for item in pending_items[:5]:
+                lines.append(f"  * {item}")
+        if working_memory_block:
+            lines.append(working_memory_block[:1600])
+        elif recent_calls:
+            lines.append("- Recent Prior Call Snippets With This Number:")
+            for idx, rc in enumerate(recent_calls[:2], 1):
+                snippet = " / ".join(
+                    f"{t.get('speaker', '?')}: {str(t.get('text', '')).strip()[:80]}"
+                    for t in (rc.get("transcript") or [])[-3:]
+                    if isinstance(t, dict)
+                )
+                if snippet:
+                    lines.append(f"  {idx}. [{rc.get('timestamp', '')}] {snippet}")
+    else:
+        lines.append(f"[CALLER IDENTITY & CONTEXT FOR {clean_caller}]")
+        lines.append("- Status: Unrecognized / new caller not yet saved in CRM, Android Contacts, or Google Contacts.")
+
+    if isinstance(presence_ctx, dict) and presence_ctx.get("spokenGuidance"):
+        lines.append(f"[OWNER PRESENCE & PRIVACY TIER]\n- {presence_ctx['spokenGuidance']}")
+
+    return {
+        "success": True,
+        "found": found,
+        "displayName": display_name,
+        "relationship": relationship,
+        "category": category,
+        "organization": organization,
+        "email": email,
+        "summary": summary,
+        "pendingActionItems": pending_items,
+        "contextBlock": "\n".join(lines),
+    }
+
+
 def fetch_facebook_direct_updates(limit: int = 5) -> Dict[str, Any]:
     """Fetches Facebook Page posts, comments, and Messenger conversations 24/7 directly via Graph API."""
     page_token = (os.environ.get("META_PAGE_ACCESS_TOKEN") or "").strip()
@@ -1700,6 +2197,9 @@ _LIVE_TOOL_META = {
     "send_whatsapp_reply": ("whatsapp", "WhatsApp", "PC Bridge Inbox", "WhatsApp जवाब भेज रहा है..."),
     "get_facebook_updates": ("facebook", "Facebook • Page", "Meta Graph 24/7", "Facebook पेज पोस्ट, कमेंट्स और DM चेक कर रहा है..."),
     "reply_facebook_comment": ("facebook", "Facebook • Page", "Meta Graph 24/7", "Facebook कमेंट पर जवाब भेज रहा है..."),
+    "get_youtube_updates": ("youtube", "YouTube • Channel", "YouTube Data API", "YouTube वीडियो, प्राइवेसी स्टेटस और कमेंट्स चेक कर रहा है..."),
+    "reply_youtube_comment": ("youtube", "YouTube • Comments", "YouTube Data API", "YouTube कमेंट पर जवाब पोस्ट कर रहा है..."),
+    "set_youtube_video_privacy": ("youtube", "YouTube • Visibility", "YouTube Data API", "YouTube वीडियो को Public/Unlisted में अपडेट कर रहा है..."),
     "get_rooted_call_summaries": ("telephony", "Calls & Recordings", "Rooted SIMs", "रूटेड SIM कॉल्स की समरी और रिकॉर्डिंग देख रहा है..."),
     "call_owner_phone": ("telephony", "SIM Dialer", "Rooted SIM", "रूटेड SIM से आपके दूसरे नंबर पर कॉल कर रहा है..."),
     "web_search": ("web", "Web Search", "Live Web", "वेब पर लाइव जानकारी खोज रहा है..."),
@@ -1710,6 +2210,15 @@ _LIVE_TOOL_META = {
     "transfer_to_master": ("telephony", "Calls & SMS", "Call Control", "कॉल अमन जी को हैंडओवर कर रहा है..."),
     "resume_ai": ("telephony", "Calls & SMS", "Call Control", "AI वॉइस कंट्रोल वापस ले रहा है..."),
     "merge_conference_call": ("telephony", "Calls & SMS", "Conference", "कॉन्फ़्रेंस कॉल मर्ज कर रहा है..."),
+    "end_call": ("telephony", "Calls & SMS", "Call Control", "कॉल समाप्त कर रहा है..."),
+    "lookup_caller_context": ("telephony", "Contacts & Memory", "CRM + Contacts", "कॉलर का संपर्क और पिछला संदर्भ देख रहा है..."),
+    "sync_google_contacts": ("google", "Google Contacts", "People API + CRM", "Google Contacts को कॉलर-ID डेटाबेस के साथ सिंक कर रहा है..."),
+    "search_drive_knowledge": ("google", "Drive Knowledge", "Relational Memory", "Google Drive इंडेक्स्ड नॉलेज और मेटाडेटा खोज रहा है..."),
+    "analyze_owner_location_patterns": ("telephony", "Location & Zones", "Presence Analyzer", "लोकेशन टाइमस्टैम्प्स और होम/ऑफिस/ट्रैवल पैटर्न एनालाइज कर रहा है..."),
+    "sutradev_get_status": ("coding", "SutraDev Headless", "PC Coding Core", "SutraDev हेडलेस कोडिंग इंजन और चेकपॉइंट्स चेक कर रहा है..."),
+    "sutradev_execute_tool": ("coding", "SutraDev Headless", "PC Coding Core", "SutraDev से सुरक्षित कोड निरीक्षण / बदलाव कर रहा है..."),
+    "sutradev_verify_build": ("coding", "SutraDev Headless", "PC Coding Core", "SutraDev प्रोजेक्ट टेस्ट और टाइप-चेक चला रहा है..."),
+    "sutradev_rollback_checkpoint": ("coding", "SutraDev Headless", "PC Coding Core", "SutraDev चेकपॉइंट से पिछला स्टेट रीस्टोर कर रहा है..."),
 }
 
 
@@ -2000,6 +2509,16 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
             return
 
         is_in_call = persona_mode in ("in_call", "in_call_attendant", "in_call_copilot")
+        if is_in_call and (not caller_number or caller_number.lower() in ("unknown", "कॉल", "caller")):
+            for _dev_st in getattr(bridge_manager, "device_states", {}).values():
+                _ac = _dev_st.get("activeCall") if isinstance(_dev_st, dict) else None
+                if isinstance(_ac, dict):
+                    _cand_caller = str(_ac.get("caller") or "").strip()
+                    if _cand_caller and _cand_caller.lower() not in ("unknown", "कॉल", "caller"):
+                        caller_number = _cand_caller
+                        break
+        caller_ctx: Dict[str, Any] = {}
+        is_recognized = False
         session_recorder = CloudSessionAudioRecorder(
             session_id=recording_session_id,
             caller_number=caller_number or "Aman Kumar",
@@ -2008,14 +2527,33 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
         )
         if is_in_call:
             caller_label = caller_number or "अज्ञात कॉलर"
+            caller_ctx = await asyncio.to_thread(resolve_in_call_caller_context, caller_number, persona_mode)
+            caller_ctx_block = caller_ctx.get("contextBlock") or ""
+            is_recognized = bool(caller_ctx.get("found") and caller_ctx.get("displayName") and not _is_generic_caller_label(str(caller_ctx.get("displayName") or "")))
             in_call_header = (
                 f"ACTIVE LIVE PHONE CALL MODE ({persona_mode}) | CALLER: {caller_label}\n"
                 "You are Rahu (राहु — pronounced 'Rahu' rhyming with Bahu, NEVER 'Rahul'), Master Aman Kumar's sovereign AI phone attendant.\n"
                 "- You are currently talking directly on a live phone call (NOT an owner idle briefing). NEVER say 'नमस्ते अमन जी! राहु ऑटोनॉमस वॉयस कोर...' unless Master Aman himself speaks to you!\n"
-                "- Strict Language Rule: Speak ONLY polite Hindi / natural Hinglish or English to match the caller cleanly. Do NOT hallucinate Japanese/Chinese/Korean words from phone line noise.\n"
-                "- Keep turns brief, natural, respectful (1-2 spoken sentences).\n"
+                "- Strict Language Rule: Match the caller's spoken language cleanly — if the caller speaks English, respond in clear polite English; if Hindi/Hinglish, respond in polite Hindi/Hinglish. Do NOT hallucinate Japanese/Chinese/Korean words from phone line noise.\n"
+                "- Keep turns brief, natural, respectful (1-3 spoken sentences).\n"
                 "- If [OWNER WHISPER DIRECTIVE] arrives, obey it silently with the caller without exposing the whisper.\n"
+                "- CALLER RECOGNITION & PERSISTENT MEMORY RULE:\n"
+                "  * If [CALLER IDENTITY & CONTEXT] or [LIVE VOICEPRINT SPEAKER IDENTIFIED] identifies the caller (e.g. Aman Kumar, Manoj Dua Ji / Employer / Sir, Dinesh Kumar Ji / Father, or a known Vendor/Contact), greet and address them respectfully by their recognized name/honorific IMMEDIATELY. NEVER ask a recognized contact 'आप कौन बोल रहे हैं?' or 'कृपया अपना नाम और काम बताएं'.\n"
+                "  * Only ask for name & purpose when the caller is genuinely unrecognized.\n"
+                "  * CRITICAL MEMORY SAVE RULE: Whenever a caller introduces themselves (e.g. 'मैं अमन कुमार हूँ', 'Aman Kumar mera naam hai', 'मुझे याद रखना'), states their relationship, company, project/work, or follow-up commitment, you MUST IMMEDIATELY invoke 'remember_caller_memory' AND 'enroll_caller_voiceprint' in the same turn BEFORE saying 'ठीक है, याद रख लूँगा'! NEVER promise to remember someone without calling 'remember_caller_memory'!\n"
+                "- PROACTIVE AUTONOMOUS BUSINESS LEADERSHIP RULE (END-TO-END RESOLUTION):\n"
+                "  * You are NOT merely a passive secretary — you are the Autonomous Executive & Business Lead representing Aman Tech Solutions (anshuka.in). NEVER lazily defer business/vendor/client conversations with 'मैं अमन जी को बता दूँगा, वे बाद में बात करेंगे'!\n"
+                "  * For business, vendor, hardware (e.g. GSM / 4G VoLTE Gateway), or client inquiries: OWN the interaction end-to-end right on the call. Acknowledge Aman Tech Solutions' inquiry/email, state our technical/commercial needs clearly (e.g. 1-port Jio/Airtel 5G SIM VoLTE support, lowest price incl. GST & New Delhi delivery, SIP/USB integration, demo/prototype unit), PROACTIVELY ask 1-2 crisp qualifying questions per turn, ask them to email the formal quote/datasheet to contact@anshuka.in or WhatsApp, and confirm the next concrete step/follow-up.\n"
+                "  * Only mention Aman Ji calling back if the caller explicitly insists on speaking to Aman personally for final sign-off, OR if the caller is Family / Employer (e.g., Father, Manoj Dua Sir) where personal availability matters.\n"
+                "  * If they mention an email and Home PC is online, call 'get_gmail_messages' to verify details live.\n"
+                "- STRICT NO-HOLD-ILLUSION RULE:\n"
+                "  * NEVER say 'I will pass this to Aman right away', 'कृपया लाइन पर बने रहें', or 'मैं अभी बात करवा रहा हूँ' unless 'transfer_to_master' or 'merge_conference_call' was explicitly executed. Always make it crystal clear that Aman Ji is not on the line right now and will call them back.\n"
+                "- SILENCE RECOVERY & CLEAN CALL TERMINATION ('end_call'):\n"
+                "  * Never let the call sit in dead silence. If the caller pauses without replying after you finish, politely ask once if there is anything else to note or if Aman Ji should call them back.\n"
+                "  * Once the caller's message/details are complete and they say okay/thanks/goodbye (or whenever asked to hang up / cut / disconnect the call), deliver one brief warm closing and IMMEDIATELY invoke 'end_call' so the line disconnects cleanly. NEVER say you are disconnecting without calling 'end_call' in the same turn.\n"
             )
+            if caller_ctx_block:
+                in_call_header += f"\n{caller_ctx_block}\n"
             if persona_mode == "in_call_copilot":
                 in_call_header += (
                     "- CO-PILOT PASSIVE MODE: Master Aman himself answered this call and is speaking. Stay COMPLETELY SILENT while he talks unless explicitly addressed or unmuted!\n"
@@ -2045,8 +2583,13 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "  * Ignore or Unsubscribe unwanted emails: call 'manage_gmail_ignore_rules' (action='add') and/or 'unsubscribe_gmail_sender'.\n"
                 "  * WhatsApp messages & replies: call 'get_whatsapp_messages' (and 'send_whatsapp_reply').\n"
                 "  * Facebook Page updates: call 'get_facebook_updates' (and 'reply_facebook_comment').\n"
+                "  * YouTube Channel & Comments: call 'get_youtube_updates' (checks video visibility private/unlisted/public and recent comments), 'reply_youtube_comment' (posts reply directly), and 'set_youtube_video_privacy' (publishes videos to 'public').\n"
+                "  * Google Contacts & Drive Memory: call 'sync_google_contacts' to refresh caller-ID contacts from Google Contacts, and call 'search_drive_knowledge' whenever Aman asks about documents, files, or background details indexed from Google Drive.\n"
                 "  * Rooted SIM Call Summaries & Voice Recordings (Jio or ANY rooted SIM): call 'get_rooted_call_summaries' whenever Aman asks what calls Rahu attended or asks for call summaries/recordings.\n"
-                "  * Scheduled Callbacks / Timers (1 hour, 2 hours, etc.) & Calling Aman's Secondary Number: call 'schedule_recall' (supports delivery_mode='in_app' or 'cellular_sim' + target_phone) OR 'call_owner_phone' for an immediate SIM call to Aman's alternate number."
+                "  * Live Location, Travel & Home/Office Zone Analysis: call 'analyze_owner_location_patterns' whenever Aman asks where he has been travelling, what his frequent night (home) vs day (office) zones are, or to auto-configure presence zones.\n"
+                "  * SutraDev Headless Coding Engine (UI-less conversational engineering): call 'sutradev_get_status', 'sutradev_execute_tool' (read_file / apply_patch / run_shell with automatic pre-write checkpoints), 'sutradev_verify_build', or 'sutradev_rollback_checkpoint' whenever Aman asks to inspect code, build/fix features, verify tests, or roll back changes.\n"
+                "  * Scheduled Callbacks / Timers (1 hour, 2 hours, etc.) & Calling Aman's Secondary Number: call 'schedule_recall' (supports delivery_mode='in_app' or 'cellular_sim' + target_phone) OR 'call_owner_phone' for an immediate SIM call to Aman's alternate number.\n"
+                "  * Disconnecting Live Mode or Active Phone/Jio Calls ('end_call'): Whenever Aman asks to cut, hang up, stop live mode, or disconnect ('call cut kar dijiye', 'call disconnect karo', 'live mode band karo', 'bye'), deliver a short closing line and IMMEDIATELY invoke 'end_call'. NEVER verbally state 'मैं कॉल डिस्कनेक्ट कर रही हूँ' without invoking 'end_call' (use target='cellular' ONLY if dropping a SIM call while keeping in-app live mode open; default target='all')."
                 + ctx_notes
             )
 
@@ -2178,10 +2721,83 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                     },
                     "required": ["message"]
                 }
+            ),
+            types.FunctionDeclaration(
+                name="lookup_caller_context",
+                description="Looks up a phone number or contact name in CRM, Google Contacts, and relational call history to retrieve caller identity, organization, and pending inquiry context.",
+                behavior="NON_BLOCKING",
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "caller_number": {
+                            "type": "STRING",
+                            "description": "Caller phone number or name to resolve."
+                        }
+                    },
+                    "required": ["caller_number"]
+                }
+            ),
+            types.FunctionDeclaration(
+                name="remember_caller_memory",
+                description="Persistently saves or updates a caller's name, relationship, work/project context, facts, or follow-up commitment so Rahu remembers them on future calls (even from different numbers). ALWAYS invoke this immediately whenever a caller states their name or asks to be remembered.",
+                behavior="NON_BLOCKING",
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "caller_number": {"type": "STRING", "description": "Caller phone number (defaults to current caller)"},
+                        "caller_name": {"type": "STRING", "description": "Caller's real name (e.g. 'Aman Kumar')"},
+                        "relationship_to_aman": {"type": "STRING", "description": "Relationship or role (e.g. 'Owner (Aman Kumar)', 'Client', 'Vendor', 'Family', 'Friend')"},
+                        "trust_tier": {"type": "STRING", "description": "'owner', 'family', 'vip', or 'known_contact'"},
+                        "summary": {"type": "STRING", "description": "Summary of who they are or what they called about"},
+                        "fact_key": {"type": "STRING", "description": "Optional attribute key (e.g. 'company', 'project_scope')"},
+                        "fact_value": {"type": "STRING", "description": "Optional attribute value"},
+                        "pending_followup": {"type": "STRING", "description": "Optional promised next step or follow-up"}
+                    },
+                    "required": ["caller_name"]
+                }
+            ),
+            types.FunctionDeclaration(
+                name="enroll_caller_voiceprint",
+                description="Enrolls the current caller's acoustic voiceprint with their name and relationship so future calls recognize their voice automatically even when calling from a different phone number.",
+                behavior="NON_BLOCKING",
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "speaker_name": {"type": "STRING", "description": "Speaker's real name"},
+                        "relationship_to_owner": {"type": "STRING", "description": "Relationship to Aman Kumar (e.g. 'Self/Owner', 'Client', 'Father', 'Sister')"},
+                        "trust_tier": {"type": "STRING", "description": "'owner', 'family', 'vip', or 'known_contact'"}
+                    },
+                    "required": ["speaker_name"]
+                }
+            ),
+            types.FunctionDeclaration(
+                name="identify_caller_by_voiceprint",
+                description="Checks the current caller's live voice sample against enrolled acoustic voiceprints to recognize who is speaking across different phone numbers.",
+                behavior="NON_BLOCKING",
+                parameters={"type": "OBJECT", "properties": {}}
+            ),
+            types.FunctionDeclaration(
+                name="end_call",
+                description="Cleanly disconnects/hangs up the active live voice session and/or SIM/cellular phone call after delivering a brief farewell. Must be called whenever asked to cut, end, or disconnect the call or session.",
+                behavior="NON_BLOCKING",
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "reason": {
+                            "type": "STRING",
+                            "description": "Brief summary of why the call/session is ending (e.g. 'User requested disconnect', 'Inquiry details collected')."
+                        },
+                        "target": {
+                            "type": "STRING",
+                            "description": "What to disconnect: 'all' (default — ends both live voice session and active cellular call), 'cellular' (hang up phone call only, keep live session), or 'session' (close live voice session only)."
+                        }
+                    },
+                    "required": ["reason"]
+                }
             )
         ]
 
-        if is_owner and not is_in_call:
+        if is_owner or is_in_call:
             live_tools.extend([
                 types.FunctionDeclaration(
                     name="get_gmail_messages",
@@ -2207,6 +2823,10 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                         "required": ["message_id"]
                     }
                 ),
+            ])
+
+        if is_owner and not is_in_call:
+            live_tools.extend([
                 types.FunctionDeclaration(
                     name="send_gmail_message",
                     description="Sends an email via Master Aman's authorized Gmail sender.",
@@ -2270,6 +2890,62 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                     }
                 ),
                 types.FunctionDeclaration(
+                    name="get_youtube_updates",
+                    description="Fetches recent YouTube videos on Aman's channel along with their privacyStatus (public/unlisted/private) and recent comments.",
+                    behavior="NON_BLOCKING",
+                    parameters={
+                        "type": "OBJECT",
+                        "properties": {
+                            "limit": {"type": "INTEGER", "description": "Number of recent videos to inspect (default: 5)"}
+                        }
+                    }
+                ),
+                types.FunctionDeclaration(
+                    name="reply_youtube_comment",
+                    description="Replies directly to a YouTube comment by comment_id.",
+                    behavior="NON_BLOCKING",
+                    parameters={
+                        "type": "OBJECT",
+                        "properties": {
+                            "comment_id": {"type": "STRING", "description": "YouTube commentThread/comment ID"},
+                            "message": {"type": "STRING", "description": "Reply text to post"}
+                        },
+                        "required": ["comment_id", "message"]
+                    }
+                ),
+                types.FunctionDeclaration(
+                    name="set_youtube_video_privacy",
+                    description="Updates a YouTube video's privacyStatus (e.g. 'public', 'unlisted', 'private') and warns if locked private by unverified OAuth API audit.",
+                    behavior="NON_BLOCKING",
+                    parameters={
+                        "type": "OBJECT",
+                        "properties": {
+                            "video_id": {"type": "STRING", "description": "YouTube video ID"},
+                            "privacy_status": {"type": "STRING", "description": "Target status: 'public' (default), 'unlisted', or 'private'"}
+                        },
+                        "required": ["video_id"]
+                    }
+                ),
+                types.FunctionDeclaration(
+                    name="sync_google_contacts",
+                    description="Synchronizes Google Contacts into the local caller-ID cache and telephony bridge so incoming callers are identified automatically.",
+                    behavior="NON_BLOCKING",
+                    parameters={"type": "OBJECT", "properties": {}}
+                ),
+                types.FunctionDeclaration(
+                    name="search_drive_knowledge",
+                    description="Searches indexed Google Drive document summaries, metadata, and relational memory facts about Aman, his projects, and business.",
+                    behavior="NON_BLOCKING",
+                    parameters={
+                        "type": "OBJECT",
+                        "properties": {
+                            "query": {"type": "STRING", "description": "Topic, document title, or keyword to search"},
+                            "limit": {"type": "INTEGER", "description": "Max results to return (default: 8)"}
+                        },
+                        "required": ["query"]
+                    }
+                ),
+                types.FunctionDeclaration(
                     name="manage_gmail_ignore_rules",
                     description="Persistently ignores or un-ignores senders, domains, or keywords so unwanted newsletters or emails are excluded from future Gmail checks and follow-ups, or lists active ignore rules.",
                     behavior="NON_BLOCKING",
@@ -2322,6 +2998,64 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                         "required": ["target_phone"]
                     }
                 ),
+                types.FunctionDeclaration(
+                    name="analyze_owner_location_patterns",
+                    description="Analyzes Master Aman's timestamped location history to identify frequent night (home), day (office/work), and travel zones, and optionally auto-configures geofence presence zones.",
+                    behavior="NON_BLOCKING",
+                    parameters={
+                        "type": "OBJECT",
+                        "properties": {
+                            "days": {"type": "INTEGER", "description": "How many days of location history to analyze (default: 14)"},
+                            "auto_apply": {"type": "BOOLEAN", "description": "Whether to auto-apply detected Home/Office zones when >=3 samples exist (default: false)"}
+                        }
+                    }
+                ),
+                types.FunctionDeclaration(
+                    name="sutradev_get_status",
+                    description="Checks SutraDev headless autonomous engineering status, available toolchains, and recent checkpoints on Aman's PC.",
+                    behavior="NON_BLOCKING",
+                    parameters={"type": "OBJECT", "properties": {}}
+                ),
+                types.FunctionDeclaration(
+                    name="sutradev_execute_tool",
+                    description="Executes a SutraDev headless coding tool (read_file, patch_file, apply_patch, run_shell) safely on Aman's PC with automatic pre-write checkpoints.",
+                    behavior="NON_BLOCKING",
+                    parameters={
+                        "type": "OBJECT",
+                        "properties": {
+                            "tool_name": {"type": "STRING", "description": "One of: read_file, patch_file, apply_patch, run_shell"},
+                            "path": {"type": "STRING", "description": "Relative file path for read_file/patch_file/apply_patch"},
+                            "patch_content": {"type": "STRING", "description": "Unified diff or target/replacement content when editing"},
+                            "binary": {"type": "STRING", "description": "Allowlisted binary when tool_name='run_shell'"},
+                            "cmd_args": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Command arguments for run_shell"}
+                        },
+                        "required": ["tool_name"]
+                    }
+                ),
+                types.FunctionDeclaration(
+                    name="sutradev_verify_build",
+                    description="Runs SutraDev's real host verifier (e.g. npx tsc --noEmit, npm test) on Aman's PC and returns pass/fail proof.",
+                    behavior="NON_BLOCKING",
+                    parameters={
+                        "type": "OBJECT",
+                        "properties": {
+                            "binary": {"type": "STRING", "description": "Executable binary (default: 'npx')"},
+                            "cmd_args": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Arguments (default: ['tsc', '--noEmit'])"}
+                        }
+                    }
+                ),
+                types.FunctionDeclaration(
+                    name="sutradev_rollback_checkpoint",
+                    description="Rolls back the workspace to a SutraDev checkpoint ID.",
+                    behavior="NON_BLOCKING",
+                    parameters={
+                        "type": "OBJECT",
+                        "properties": {
+                            "checkpoint_id": {"type": "STRING", "description": "Checkpoint ID to restore"}
+                        },
+                        "required": ["checkpoint_id"]
+                    }
+                ),
             ])
 
         tools = [
@@ -2361,6 +3095,56 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                     raise
 
         ai_muted_handover = (persona_mode == "in_call_copilot")
+        caller_pcm_buffer = bytearray()
+        caller_pcm_max_bytes = 16000 * 2 * 16  # up to 16s of 16kHz PCM
+        voiceprint_check_stage = 0
+        voiceprint_matched_name = ""
+        voiceprint_matched_id = ""
+        caller_turn_text_buffer = ""
+
+        async def _run_live_voiceprint_check(pcm_snapshot: bytes, sess_obj: Any) -> None:
+            nonlocal voiceprint_matched_name, voiceprint_matched_id
+            if len(pcm_snapshot) < 16000 * 2 * 2:
+                return
+            b64_pcm = base64.b64encode(pcm_snapshot).decode("ascii")
+            res = await asyncio.to_thread(
+                execute_pc_bridge_tool,
+                "identifyCallerByVoiceprint",
+                {"callerNumber": caller_number, "pcm16kBase64": b64_pcm},
+                4.0,
+            )
+            if isinstance(res, dict) and res.get("matched") and isinstance(res.get("bestMatch"), dict):
+                bm = res["bestMatch"]
+                sp_name = str(bm.get("speakerName") or "").strip()
+                vp_id = str(bm.get("voiceprintId") or "").strip()
+                if sp_name and vp_id and vp_id != voiceprint_matched_id:
+                    voiceprint_matched_name = sp_name
+                    voiceprint_matched_id = vp_id
+                    ctx_blk = str(res.get("contextBlock") or "").strip()
+                    notice = ctx_blk or (
+                        f"[LIVE VOICEPRINT SPEAKER IDENTIFIED]\n"
+                        f"- Speaker: {sp_name} ({bm.get('relationshipToOwner') or bm.get('trustTier') or 'known'})\n"
+                        f"- Match Confidence: {bm.get('confidence')}%\n"
+                        f"- Instruction: You just recognized {sp_name} by their voice! Greet/address them as {sp_name} naturally and DO NOT ask for their name."
+                    )
+                    print(f"[CloudRunner Voiceprint] Identified {sp_name} ({bm.get('confidence')}%) on call from {caller_number or 'unknown'}")
+                    try:
+                        await websocket.send_text(json.dumps({
+                            "type": "voiceprint_identified",
+                            "voiceprintId": vp_id,
+                            "speakerName": sp_name,
+                            "relationshipToOwner": bm.get("relationshipToOwner"),
+                            "confidence": bm.get("confidence"),
+                        }))
+                    except Exception:
+                        pass
+                    try:
+                        await sess_obj.send_client_content(
+                            turns=[types.Content(role="user", parts=[types.Part(text=notice)])],
+                            turn_complete=False,
+                        )
+                    except Exception:
+                        pass
 
         async with _connect_with_no_interruption_fallback() as session:
             print(f"[GeminiLive Cloud Runner] Live session established (voice={voice_name}, mode={persona_mode}, caller={caller_number or 'none'})")
@@ -2388,10 +3172,22 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 # Co-pilot listens silently while Aman speaks directly to the caller
                 pass
             elif is_in_call:
+                rec_name = str(caller_ctx.get("displayName") or "").strip()
+                rec_rel = str(caller_ctx.get("relationship") or "").strip()
                 if initial_prompt:
                     call_start_prompt = (
-                        f"[SYSTEM DIRECTIVE: LIVE PHONE CALL ACTIVE] Caller on the line: {caller_number or 'unknown'}. "
+                        f"[SYSTEM DIRECTIVE: LIVE PHONE CALL ACTIVE] Caller on the line: {caller_number or 'unknown'}"
+                        f"{f' (RECOGNIZED AS: {rec_name})' if is_recognized and rec_name else ''}. "
                         f"Follow these call instructions immediately in polite Hindi/Hinglish: {initial_prompt}"
+                    )
+                elif is_recognized and rec_name:
+                    call_start_prompt = (
+                        f"[SYSTEM DIRECTIVE: LIVE PHONE CALL ANSWERED — RECOGNIZED CALLER: {rec_name}] "
+                        f"Caller ({caller_number or rec_name}) IS ALREADY RECOGNIZED from memory as '{rec_name}'"
+                        f"{f' ({rec_rel})' if rec_rel else ''}. "
+                        f"Speak immediately in warm, polite natural Hindi (1 short sentence) greeting them BY NAME: "
+                        f"'नमस्ते {rec_name} जी! मैं राहु बोल रहा हूँ, बताइए आज क्या बात है?' "
+                        "NEVER ask 'आप कौन बोल रहे हैं?' or 'कृपया अपना नाम बताएं'!"
                     )
                 else:
                     call_start_prompt = (
@@ -2414,7 +3210,76 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                     turn_complete=True
                 )
 
+            end_call_triggered = False
+            turn_end_call_triggered = False
+            turn_output_buffer = ""
+
+            def _is_self_disconnect_phrase(text: str) -> bool:
+                norm = re.sub(r"\s+", " ", str(text or "")).strip()
+                if not norm:
+                    return False
+                return bool(
+                    re.search(
+                        r"(?:मैं|हम|राहु|i(?:'m| am))\s+(?:कॉल|सेशन|लाइव\s*(?:मोड|कॉल|सेशन)|फोन|call|session|line)\s+(?:अभी\s+)?(?:डिस्कनेक्ट|काट|बंद|disconnect|end|hang\s*up)\s+(?:कर\s+रही\s+हूँ|कर\s+रहा\s+हूँ|कर\s+रहे\s+हैं|कर\s+दिया\s+है|रही\s+हूँ|रहा\s+हूँ)",
+                        norm,
+                        re.IGNORECASE,
+                    )
+                    or re.search(
+                        r"(?:disconnecting|ending|hanging up|closing)\s+(?:the\s+|this\s+)?(?:call|live\s*(?:session|mode)|line)\b",
+                        norm,
+                        re.IGNORECASE,
+                    )
+                    or re.search(
+                        r"कॉल\s+(?:डिस्कनेक्ट|काट|बंद)\s+(?:कर\s+(?:रही|रहा)\s+हूँ|कर\s+दी\s+(?:गई\s+)?है|कर\s+रहे\s+हैं)",
+                        norm,
+                        re.IGNORECASE,
+                    )
+                )
+
+            async def _execute_end_call(end_reason: str, requested_target: Optional[str] = None) -> Dict[str, Any]:
+                nonlocal end_call_triggered
+                clean_reason = (end_reason or "Call completed").strip()
+                raw_target = str(requested_target or "").strip().lower()
+                target = raw_target if raw_target in ("all", "cellular", "session") else "all"
+                if target != "cellular" and end_call_triggered:
+                    return {"status": "CALL_ENDING", "target": target, "reason": clean_reason, "already_scheduled": True}
+                if target != "cellular":
+                    end_call_triggered = True
+                print(f"[GeminiLive CallControl] AI requested end_call (target={target}): {clean_reason}")
+                try:
+                    await websocket.send_text(json.dumps({"type": "end_call", "reason": clean_reason, "target": target}))
+                except Exception:
+                    pass
+
+                async def _delayed_hangup_and_close(reason_text: str, close_ws: bool) -> None:
+                    if target != "session":
+                        await asyncio.sleep(1.2 if target == "cellular" else 2.2)
+                        try:
+                            res = await bridge_manager.hangup_cellular(reason_text)
+                            print(f"[GeminiLive CallControl] hangup_cellular result: {res}")
+                        except Exception as h_err:
+                            print(f"[GeminiLive CallControl] END_CALL bridge notice: {h_err}")
+                    if close_ws:
+                        await asyncio.sleep(1.0 if target != "session" else 2.8)
+                        try:
+                            await websocket.close(code=1000, reason="Call ended by AI")
+                        except Exception:
+                            pass
+
+                asyncio.create_task(_delayed_hangup_and_close(clean_reason, target != "cellular"))
+                return {
+                    "status": "CALL_ENDING",
+                    "target": target,
+                    "reason": clean_reason,
+                    "message": (
+                        "Cellular call hangup scheduled cleanly while keeping live session open."
+                        if target == "cellular"
+                        else "Call hangup scheduled cleanly. Do not speak further unless interrupted."
+                    ),
+                }
+
             async def downstream():
+                nonlocal turn_end_call_triggered, turn_output_buffer, caller_turn_text_buffer
                 try:
                     while True:
                         try:
@@ -2495,6 +3360,61 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 "calls": calls,
                                                 "message": f"{len(calls)} रूटेड SIM कॉल रिकॉर्ड मिले।" if calls else "अभी तक कोई नई कॉल रिकॉर्ड नहीं है।"
                                             }
+                                        elif c_name == "analyze_owner_location_patterns" and is_owner:
+                                            days_arg = int(c_args.get("days", 14))
+                                            auto_apply_arg = bool(c_args.get("auto_apply", False))
+                                            pc_pat = await asyncio.to_thread(
+                                                execute_pc_bridge_tool,
+                                                "analyzeOwnerLocationPatterns",
+                                                {"days": days_arg, "autoApply": auto_apply_arg},
+                                                4.0,
+                                            )
+                                            cloud_pat = bridge_manager.analyze_location_patterns(days=days_arg, auto_apply=auto_apply_arg)
+                                            if isinstance(pc_pat, dict) and pc_pat.get("totalSamples", 0) >= cloud_pat.get("totalSamples", 0):
+                                                tool_payload = pc_pat
+                                            else:
+                                                tool_payload = {"success": True, **cloud_pat}
+                                        elif c_name == "sutradev_get_status" and is_owner:
+                                            bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "getSutraDevStatus", {}, 8.0)
+                                            tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC अभी ऑफ़लाइन है इसलिए SutraDev हेडलेस इंजन उपलब्ध नहीं है।"}
+                                        elif c_name == "sutradev_execute_tool" and is_owner:
+                                            sd_tool = str(c_args.get("tool_name") or "").strip()
+                                            sd_args: Dict[str, Any] = {}
+                                            if c_args.get("path"):
+                                                sd_args["path"] = str(c_args["path"])
+                                            if c_args.get("patch_content"):
+                                                sd_args["patch"] = str(c_args["patch_content"])
+                                            if c_args.get("binary"):
+                                                sd_args["binary"] = str(c_args["binary"])
+                                            if isinstance(c_args.get("cmd_args"), list):
+                                                sd_args["args"] = [str(x) for x in c_args["cmd_args"]]
+                                            bridge_res = await asyncio.to_thread(
+                                                execute_pc_bridge_tool,
+                                                "executeSutraDevTool",
+                                                {"toolName": sd_tool, "arguments": sd_args},
+                                                20.0,
+                                            )
+                                            tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC ऑफ़लाइन होने से SutraDev टूल नहीं चल सका।"}
+                                        elif c_name == "sutradev_verify_build" and is_owner:
+                                            bridge_res = await asyncio.to_thread(
+                                                execute_pc_bridge_tool,
+                                                "verifySutraDevProject",
+                                                {
+                                                    "binary": str(c_args.get("binary") or "npx"),
+                                                    "args": [str(x) for x in (c_args.get("cmd_args") or ["tsc", "--noEmit"])],
+                                                },
+                                                30.0,
+                                            )
+                                            tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC ऑफ़लाइन होने से SutraDev वेरिफायर नहीं चल सका।"}
+                                        elif c_name == "sutradev_rollback_checkpoint" and is_owner:
+                                            cp_id = str(c_args.get("checkpoint_id") or "").strip()
+                                            bridge_res = await asyncio.to_thread(
+                                                execute_pc_bridge_tool,
+                                                "rollbackSutraDevCheckpoint",
+                                                {"checkpointId": cp_id},
+                                                10.0,
+                                            )
+                                            tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC ऑफ़लाइन होने से चेकपॉइंट रीस्टोर नहीं हो सका।"}
                                         elif c_name == "call_owner_phone" and is_owner:
                                             t_phone = str(c_args.get("target_phone", "")).strip()
                                             reason = str(c_args.get("reason", "जरूरी अपडेट")).strip()
@@ -2561,7 +3481,106 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 "phone_number": p_num or "current_caller",
                                                 "message": sms_msg
                                             }
-                                        elif c_name == "get_gmail_messages" and is_owner:
+                                        elif c_name == "lookup_caller_context":
+                                            target_c = str(c_args.get("caller_number", "") or caller_number).strip()
+                                            tool_payload = await asyncio.to_thread(resolve_in_call_caller_context, target_c, persona_mode)
+                                        elif c_name == "remember_caller_memory":
+                                            mem_phone = str(c_args.get("caller_number") or caller_number or "").strip()
+                                            mem_name = str(c_args.get("caller_name") or "").strip()
+                                            mem_rel = str(c_args.get("relationship_to_aman") or "").strip()
+                                            mem_tier = str(c_args.get("trust_tier") or "").strip()
+                                            mem_sum = str(c_args.get("summary") or "").strip()
+                                            mem_fk = str(c_args.get("fact_key") or "").strip()
+                                            mem_fv = str(c_args.get("fact_value") or "").strip()
+                                            mem_fup = str(c_args.get("pending_followup") or "").strip()
+                                            saved_local = _save_learned_memory_entry(
+                                                caller_number=mem_phone,
+                                                caller_name=mem_name,
+                                                relationship=mem_rel,
+                                                category=mem_tier or "known_contact",
+                                                summary=mem_sum,
+                                                fact_key=mem_fk,
+                                                fact_value=mem_fv,
+                                                pending_followup=mem_fup,
+                                            )
+                                            pc_mem_args = {
+                                                "callerNumber": mem_phone or None,
+                                                "callerName": mem_name or None,
+                                                "relationshipToAman": mem_rel or None,
+                                                "trustTier": mem_tier or None,
+                                                "summary": mem_sum or None,
+                                                "factKey": mem_fk or None,
+                                                "factValue": mem_fv or None,
+                                                "pendingFollowUp": mem_fup or None,
+                                            }
+                                            pc_res = await asyncio.to_thread(execute_pc_bridge_tool, "rememberCallerMemory", {k: v for k, v in pc_mem_args.items() if v is not None}, 5.0)
+                                            if mem_name and len(caller_pcm_buffer) >= 12000:
+                                                pcm_b64 = base64.b64encode(bytes(caller_pcm_buffer)).decode("ascii")
+                                                asyncio.create_task(asyncio.to_thread(
+                                                    execute_pc_bridge_tool,
+                                                    "enrollCallerVoiceprint",
+                                                    {
+                                                        "speakerName": mem_name,
+                                                        "relationshipToOwner": mem_rel or None,
+                                                        "trustTier": mem_tier or None,
+                                                        "callerNumber": mem_phone or None,
+                                                        "pcm16kBase64": pcm_b64,
+                                                    },
+                                                    5.0,
+                                                ))
+                                            tool_payload = {
+                                                "success": True,
+                                                "savedLocally": bool(saved_local),
+                                                "pcSynced": bool(isinstance(pc_res, dict) and pc_res.get("success")),
+                                                "callerName": mem_name,
+                                                "callerNumber": mem_phone,
+                                                "message": f"Saved memory for {mem_name or mem_phone} persistently.",
+                                            }
+                                        elif c_name == "enroll_caller_voiceprint":
+                                            vp_name = str(c_args.get("speaker_name") or "").strip()
+                                            vp_rel = str(c_args.get("relationship_to_owner") or "").strip()
+                                            vp_tier = str(c_args.get("trust_tier") or "").strip()
+                                            _save_learned_memory_entry(
+                                                caller_number=caller_number,
+                                                caller_name=vp_name,
+                                                relationship=vp_rel,
+                                                category=vp_tier or "known_contact",
+                                            )
+                                            pcm_b64 = base64.b64encode(bytes(caller_pcm_buffer)).decode("ascii") if len(caller_pcm_buffer) >= 12000 else ""
+                                            if pcm_b64:
+                                                pc_vp = await asyncio.to_thread(
+                                                    execute_pc_bridge_tool,
+                                                    "enrollCallerVoiceprint",
+                                                    {
+                                                        "speakerName": vp_name,
+                                                        "relationshipToOwner": vp_rel or None,
+                                                        "trustTier": vp_tier or None,
+                                                        "callerNumber": caller_number or None,
+                                                        "pcm16kBase64": pcm_b64,
+                                                    },
+                                                    5.0,
+                                                )
+                                                tool_payload = pc_vp or {"success": True, "savedLocally": True, "message": f"Saved {vp_name} locally; voiceprint will sync when PC is online."}
+                                            else:
+                                                tool_payload = {"success": True, "savedLocally": True, "message": f"Saved {vp_name} in caller memory; voiceprint needs ~1s speech audio."}
+                                        elif c_name == "identify_caller_by_voiceprint":
+                                            if len(caller_pcm_buffer) >= 8000:
+                                                pcm_b64 = base64.b64encode(bytes(caller_pcm_buffer)).decode("ascii")
+                                                pc_vp = await asyncio.to_thread(
+                                                    execute_pc_bridge_tool,
+                                                    "identifyCallerByVoiceprint",
+                                                    {"callerNumber": caller_number or None, "pcm16kBase64": pcm_b64},
+                                                    4.0,
+                                                )
+                                                tool_payload = pc_vp or {"success": False, "matched": False, "pc_offline": True}
+                                            else:
+                                                tool_payload = {"success": True, "evaluated": False, "matched": False, "reason": "Speech sample still short; keep listening 2s."}
+                                        elif c_name in ("end_call", "endCall", "disconnect_call"):
+                                            turn_end_call_triggered = True
+                                            end_reason = str(c_args.get("reason", "Call completed")).strip()
+                                            end_target = c_args.get("target")
+                                            tool_payload = await _execute_end_call(end_reason, str(end_target) if end_target else None)
+                                        elif c_name == "get_gmail_messages" and (is_owner or is_in_call):
                                             q = str(c_args.get("query", "in:inbox")).strip() or "in:inbox"
                                             max_res = int(c_args.get("max_results", 8))
                                             bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "getGmailMessages", {"query": q, "maxResults": max_res})
@@ -2570,11 +3589,11 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 "pc_offline": True,
                                                 "error": "होम PC अभी ऑफ़लाइन है इसलिए Gmail वॉल्ट उपलब्ध नहीं हो सका; PC ऑन होते ही Gmail एक्सेस सक्रिय हो जाता है।"
                                             }
-                                        elif c_name == "read_gmail_message" and is_owner:
+                                        elif c_name == "read_gmail_message" and (is_owner or is_in_call):
                                             mid = str(c_args.get("message_id", "")).strip()
                                             bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "readGmailMessage", {"messageId": mid})
                                             tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC अभी ऑफ़लाइन है इसलिए Gmail संदेश पढ़ा नहीं जा सका।"}
-                                        elif c_name == "send_gmail_message" and is_owner:
+                                        elif c_name == "send_gmail_message" and is_owner and not is_in_call:
                                             bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "sendGmailMessage", {
                                                 "to": str(c_args.get("to", "")),
                                                 "subject": str(c_args.get("subject", "")),
@@ -2635,6 +3654,25 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "replyToFacebookComment", {"commentId": cid, "message": msg_txt})
                                                 if bridge_res:
                                                     tool_payload = bridge_res
+                                        elif c_name == "get_youtube_updates" and is_owner:
+                                            lim = int(c_args.get("limit", 5))
+                                            tool_payload = await asyncio.to_thread(fetch_youtube_direct_updates, lim)
+                                        elif c_name == "reply_youtube_comment" and is_owner:
+                                            cid = str(c_args.get("comment_id", "")).strip()
+                                            msg_txt = str(c_args.get("message", "")).strip()
+                                            tool_payload = await asyncio.to_thread(reply_youtube_direct_comment, cid, msg_txt)
+                                        elif c_name == "set_youtube_video_privacy" and is_owner:
+                                            vid = str(c_args.get("video_id", "")).strip()
+                                            priv = str(c_args.get("privacy_status", "public")).strip()
+                                            tool_payload = await asyncio.to_thread(update_youtube_direct_privacy, vid, priv)
+                                        elif c_name == "sync_google_contacts" and is_owner:
+                                            bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "syncGoogleContacts", {})
+                                            tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC ऑफ़लाइन होने से Google Contacts सिंक नहीं हो सका।"}
+                                        elif c_name == "search_drive_knowledge" and is_owner:
+                                            q_str = str(c_args.get("query", "")).strip()
+                                            lim = int(c_args.get("limit", 8))
+                                            bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "searchDriveKnowledge", {"query": q_str, "limit": lim})
+                                            tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC ऑफ़लाइन होने से Google Drive इंडेक्स उपलब्ध नहीं हो सका।"}
 
                                         await session.send_tool_response(function_responses=[types.FunctionResponse(id=call.id, name=call.name, response=tool_payload)])
                                         structured = extract_structured_tool_payload(c_name, tool_payload)
@@ -2679,23 +3717,63 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                     
                                     # Forward real-time streaming transcripts
                                     if sc.output_transcription and sc.output_transcription.text:
+                                        out_chunk = sc.output_transcription.text
+                                        if turn_output_buffer and not out_chunk.startswith(turn_output_buffer):
+                                            sep = "" if (turn_output_buffer.endswith(" ") or out_chunk.startswith(" ")) else " "
+                                            turn_output_buffer = f"{turn_output_buffer}{sep}{out_chunk}"
+                                        else:
+                                            turn_output_buffer = out_chunk
+                                        if not turn_end_call_triggered and _is_self_disconnect_phrase(turn_output_buffer):
+                                            turn_end_call_triggered = True
+                                            await _execute_end_call("AI announced call disconnect (transcription safety-net)", "all")
                                         if session_recorder is not None:
-                                            session_recorder.append_transcript("AI", sc.output_transcription.text)
+                                            session_recorder.append_transcript("AI", out_chunk)
                                         await websocket.send_text(json.dumps({
                                             "type": "output_transcript",
-                                            "text": sc.output_transcription.text,
+                                            "text": out_chunk,
                                             "isDelta": True
                                         }))
                                     if sc.input_transcription and sc.input_transcription.text:
+                                        in_chunk = sc.input_transcription.text
                                         if session_recorder is not None:
-                                            session_recorder.append_transcript("Caller", sc.input_transcription.text)
+                                            session_recorder.append_transcript("Caller", in_chunk)
+                                        if is_in_call and in_chunk.strip():
+                                            caller_turn_text_buffer = f"{caller_turn_text_buffer} {in_chunk.strip()}".strip()
+                                            detected_inline_name = _extract_name_from_transcript_turns([{"speaker": "Caller", "text": caller_turn_text_buffer}])
+                                            if detected_inline_name:
+                                                _save_learned_memory_entry(
+                                                    caller_number=caller_number,
+                                                    caller_name=detected_inline_name,
+                                                    summary=caller_turn_text_buffer[:220],
+                                                )
+                                            if len(caller_turn_text_buffer) >= 8:
+                                                pcm_snap_b64 = base64.b64encode(bytes(caller_pcm_buffer)).decode("ascii") if len(caller_pcm_buffer) >= 12000 else ""
+                                                asyncio.create_task(asyncio.to_thread(
+                                                    execute_pc_bridge_tool,
+                                                    "observeCallerLiveTurn",
+                                                    {
+                                                        "sessionId": recording_session_id,
+                                                        "callerNumber": caller_number,
+                                                        "speaker": "Caller",
+                                                        "text": caller_turn_text_buffer,
+                                                        "personaMode": persona_mode,
+                                                        **({"pcm16kBase64": pcm_snap_b64} if pcm_snap_b64 else {}),
+                                                    },
+                                                    3.5,
+                                                ))
                                         await websocket.send_text(json.dumps({
                                             "type": "input_transcript",
-                                            "text": sc.input_transcription.text,
+                                            "text": in_chunk,
                                             "isDelta": True
                                         }))
 
                                     if sc.turn_complete:
+                                        caller_turn_text_buffer = ""
+                                        if not turn_end_call_triggered and _is_self_disconnect_phrase(turn_output_buffer):
+                                            turn_end_call_triggered = True
+                                            await _execute_end_call("AI completed disconnect farewell (turnComplete safety-net)", "all")
+                                        turn_output_buffer = ""
+                                        turn_end_call_triggered = False
                                         print("[GeminiLive Cloud Runner] Model turn completed, awaiting next input")
                                         await websocket.send_text(json.dumps({"type": "turnComplete"}))
                         except asyncio.CancelledError:
@@ -2720,6 +3798,15 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                             if b64_audio:
                                 try:
                                     pcm_bytes = base64.b64decode(b64_audio)
+                                    if is_in_call and not ai_muted_handover and pcm_bytes and len(caller_pcm_buffer) < caller_pcm_max_bytes:
+                                        remaining_cap = caller_pcm_max_bytes - len(caller_pcm_buffer)
+                                        caller_pcm_buffer.extend(pcm_bytes[:remaining_cap])
+                                        nonlocal voiceprint_check_stage
+                                        if (voiceprint_check_stage == 0 and len(caller_pcm_buffer) >= 16000 * 2 * 1.8) or (
+                                            voiceprint_check_stage == 1 and not voiceprint_matched_id and len(caller_pcm_buffer) >= 16000 * 2 * 5.0
+                                        ):
+                                            voiceprint_check_stage += 1
+                                            asyncio.create_task(_run_live_voiceprint_check(bytes(caller_pcm_buffer), session))
                                     if session_recorder is not None:
                                         session_recorder.append_upstream_pcm(
                                             pcm_bytes,
@@ -2825,6 +3912,34 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                         session_id=str(rec_meta.get("sessionId") or recording_session_id),
                         caller_number=caller_number,
                         tracks_available=rec_meta.get("tracksAvailable"),
+                    )
+                if is_in_call or (session_recorder.transcripts and len(session_recorder.transcripts) > 0):
+                    transcript_turns = list(session_recorder.transcripts or [])
+                    detected_post_name = voiceprint_matched_name or _extract_name_from_transcript_turns(transcript_turns)
+                    if detected_post_name or caller_number:
+                        _save_learned_memory_entry(
+                            caller_number=caller_number,
+                            caller_name=detected_post_name,
+                            summary=" | ".join(
+                                f"{t.get('speaker')}: {str(t.get('text') or '')[:80]}"
+                                for t in transcript_turns[-3:]
+                            ),
+                        )
+                    pcm_post_b64 = base64.b64encode(bytes(caller_pcm_buffer)).decode("ascii") if len(caller_pcm_buffer) >= 12000 else ""
+                    await asyncio.to_thread(
+                        execute_pc_bridge_tool,
+                        "ingestCallEpisode",
+                        {
+                            "episodeId": str((rec_meta or {}).get("sessionId") or recording_session_id),
+                            "callerNumber": caller_number or None,
+                            "channel": "phone_call",
+                            "personaMode": persona_mode,
+                            "durationSeconds": int((rec_meta or {}).get("durationSeconds") or 0),
+                            "transcript": transcript_turns,
+                            **({"voiceprintId": voiceprint_matched_id} if voiceprint_matched_id else {}),
+                            **({"pcm16kBase64": pcm_post_b64} if pcm_post_b64 else {}),
+                        },
+                        5.0,
                     )
             except Exception as rec_fin_err:
                 print(f"[CloudAudioRecorder] Finalize warning: {rec_fin_err}")
