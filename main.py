@@ -36,7 +36,7 @@ import threading
 from pathlib import Path
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from google import genai
 from google.genai import types
@@ -54,6 +54,7 @@ from device_bridge import (
     handle_mobile_events_ws,
     mobile_router,
     render_telephony_dashboard_html,
+    require_bridge_auth,
     telephony_router,
 )
 
@@ -1219,6 +1220,312 @@ async def get_mobile_attended_calls(limit: int = 30):
         "scheduledCallbacks": bridge_manager.scheduled_callbacks[:15],
     }
 
+
+@app.get("/api/telephony/contacts-pad", dependencies=[Depends(require_bridge_auth)])
+async def get_cloud_contacts_pad(q: str = "", category: str = "all", limit: int = 250):
+    """Unified Cloud + PC Contact Pad: merges PC relational/Google/CRM memory with cloud learned memory, CRM, and synced phone contacts."""
+    q_norm = str(q or "").strip().lower()
+    cat_norm = str(category or "all").strip().lower()
+    limit_val = min(500, max(1, int(limit or 250)))
+
+    merged: Dict[str, Dict[str, Any]] = {}
+
+    def ensure_entry(key: str, phone: str, last10: str) -> Dict[str, Any]:
+        if key in merged:
+            if not merged[key].get("phone") and phone:
+                merged[key]["phone"] = phone
+            if not merged[key].get("phoneLast10") and last10:
+                merged[key]["phoneLast10"] = last10
+            return merged[key]
+        item = {
+            "key": key,
+            "phone": phone,
+            "phoneLast10": last10,
+            "displayName": phone or key,
+            "relationship": "",
+            "trustTier": "unknown",
+            "preferredLanguage": "hi-IN",
+            "toneStyle": "",
+            "summary": "",
+            "email": "",
+            "organization": "",
+            "interactionCount": 0,
+            "lastSeenAt": None,
+            "voiceprintCount": 0,
+            "voiceprintIds": [],
+            "sources": [],
+            "recentFacts": [],
+            "latestEpisode": None,
+        }
+        merged[key] = item
+        return item
+
+    def add_src(item: Dict[str, Any], src: str) -> None:
+        if src not in item["sources"]:
+            item["sources"].append(src)
+
+    # 1. Try PC bridge getContactsPad first (includes PostgreSQL memory + voiceprints + Google Contacts + PC CRM + phone_sync)
+    pc_google_status = None
+    pc_bridge_online = False
+    try:
+        pc_res = await asyncio.to_thread(
+            execute_pc_bridge_tool,
+            "getContactsPad",
+            {"limit": 400},
+            5.0,
+        )
+        pc_payload = (pc_res or {}).get("result") if isinstance(pc_res, dict) else None
+        if isinstance(pc_payload, dict) and pc_payload.get("success"):
+            pc_bridge_online = True
+            pc_google_status = pc_payload.get("googleSyncStatus")
+            for c in (pc_payload.get("contacts") or []):
+                if not isinstance(c, dict):
+                    continue
+                last10 = _normalize_last10(str(c.get("phoneLast10") or c.get("phone") or c.get("key") or ""))
+                key = last10 or str(c.get("key") or "")
+                if not key:
+                    continue
+                phone = str(c.get("phone") or (f"+91{last10}" if len(last10) == 10 else "")).strip()
+                item = ensure_entry(key, phone, last10)
+                for src in (c.get("sources") or []):
+                    add_src(item, str(src))
+                for field in ("displayName", "relationship", "trustTier", "preferredLanguage", "toneStyle", "summary", "email", "organization", "lastSeenAt"):
+                    if c.get(field) and not _is_generic_caller_label(str(c.get(field))):
+                        item[field] = c.get(field)
+                item["interactionCount"] = max(int(item["interactionCount"]), int(c.get("interactionCount") or 0))
+                item["voiceprintCount"] = max(int(item["voiceprintCount"]), int(c.get("voiceprintCount") or 0))
+                if isinstance(c.get("voiceprintIds"), list):
+                    for vp_id in c["voiceprintIds"]:
+                        if vp_id not in item["voiceprintIds"]:
+                            item["voiceprintIds"].append(vp_id)
+                if isinstance(c.get("recentFacts"), list):
+                    item["recentFacts"] = c["recentFacts"][:6]
+                if c.get("latestEpisode"):
+                    item["latestEpisode"] = c["latestEpisode"]
+    except Exception:
+        pass
+
+    # 2. Merge Cloud local CRM store
+    for raw_k, val in _load_local_crm_contacts().items():
+        if not isinstance(val, dict):
+            continue
+        last10 = _normalize_last10(str(val.get("phoneNumber") or raw_k))
+        if not last10:
+            continue
+        phone = str(val.get("phoneNumber") or f"+91{last10}").strip()
+        item = ensure_entry(last10, phone, last10)
+        add_src(item, "crm")
+        if val.get("displayName") and not _is_generic_caller_label(str(val["displayName"])):
+            item["displayName"] = str(val["displayName"]).strip()
+        if val.get("relationship") and not item["relationship"]:
+            item["relationship"] = str(val["relationship"]).strip()
+        if val.get("category") and item["trustTier"] == "unknown":
+            item["trustTier"] = str(val["category"]).lower()
+        if val.get("preferredLanguage"):
+            item["preferredLanguage"] = str(val["preferredLanguage"])
+        if val.get("toneStyle") and not item["toneStyle"]:
+            item["toneStyle"] = str(val["toneStyle"])
+        elif val.get("preferredHonorific") and not item["toneStyle"]:
+            item["toneStyle"] = str(val["preferredHonorific"])
+        if val.get("notes") and not item["summary"]:
+            item["summary"] = str(val["notes"])
+
+    # 3. Merge Cloud learned caller memory
+    for raw_k, val in _load_learned_memory().items():
+        if not isinstance(val, dict):
+            continue
+        last10 = _normalize_last10(str(val.get("phoneNumber") or raw_k))
+        key = last10 or str(raw_k)
+        if not key:
+            continue
+        phone = str(val.get("phoneNumber") or (f"+91{last10}" if len(last10) == 10 else "")).strip()
+        item = ensure_entry(key, phone, last10)
+        add_src(item, "learned_memory")
+        if val.get("displayName") and not _is_generic_caller_label(str(val["displayName"])):
+            if _is_generic_caller_label(item["displayName"]) or item["displayName"] == item["phone"]:
+                item["displayName"] = str(val["displayName"]).strip()
+        if val.get("relationship") and not item["relationship"]:
+            item["relationship"] = str(val["relationship"]).strip()
+        if val.get("category") and item["trustTier"] == "unknown":
+            item["trustTier"] = str(val["category"]).lower()
+        if val.get("summary") and not item["summary"]:
+            item["summary"] = str(val["summary"])
+        facts = val.get("facts") or {}
+        if isinstance(facts, dict):
+            for fk, fv in facts.items():
+                if not any(rf.get("key") == fk for rf in item["recentFacts"]):
+                    item["recentFacts"].append({"key": str(fk), "value": str(fv), "category": "context"})
+                if re.search(r"tone|address|style|honorific", str(fk), re.I) and not item["toneStyle"]:
+                    item["toneStyle"] = str(fv)
+
+    # 4. Merge synced phone contacts in cloud bridge_manager
+    for sc_k, sc_v in dict(getattr(bridge_manager, "synced_contacts", {}) or {}).items():
+        if not isinstance(sc_v, dict):
+            continue
+        raw_num = sc_v.get("phoneNumber") or sc_v.get("normalizedPhone") or sc_k
+        last10 = _normalize_last10(str(raw_num))
+        if not last10:
+            continue
+        phone = str(raw_num or f"+91{last10}").strip()
+        item = ensure_entry(last10, phone, last10)
+        add_src(item, "phone_sync")
+        sc_name = str(sc_v.get("name") or sc_v.get("displayName") or "").strip()
+        if sc_name and not _is_generic_caller_label(sc_name):
+            if _is_generic_caller_label(item["displayName"]) or item["displayName"] == item["phone"]:
+                item["displayName"] = sc_name
+
+    all_items = list(merged.values())
+
+    def _is_fam(x: Dict[str, Any]) -> bool:
+        return bool(re.search(r"family|owner|father|mother|sister|brother|vip|पिता|माता|बहन|भाई", f"{x.get('trustTier','')} {x.get('relationship','')} {x.get('displayName','')}", re.I))
+
+    def _is_rec(x: Dict[str, Any]) -> bool:
+        srcs = set(x.get("sources") or [])
+        return bool(srcs & {"relational_memory", "voiceprint", "crm", "learned_memory"})
+
+    filtered: List[Dict[str, Any]] = []
+    for item in all_items:
+        if cat_norm == "recognized" and not _is_rec(item):
+            continue
+        if cat_norm == "family" and not _is_fam(item):
+            continue
+        if cat_norm == "voiceprint" and int(item.get("voiceprintCount") or 0) == 0:
+            continue
+        if cat_norm == "google" and "google_contacts" not in (item.get("sources") or []):
+            continue
+        if cat_norm == "phone_sync" and "phone_sync" not in (item.get("sources") or []):
+            continue
+        if q_norm:
+            hay = " ".join([
+                str(item.get("displayName") or ""),
+                str(item.get("phone") or ""),
+                str(item.get("phoneLast10") or ""),
+                str(item.get("relationship") or ""),
+                str(item.get("summary") or ""),
+                str(item.get("toneStyle") or ""),
+                str(item.get("email") or ""),
+                " ".join(f"{f.get('key','')} {f.get('value','')}" for f in (item.get("recentFacts") or [])),
+            ]).lower()
+            if q_norm not in hay:
+                continue
+        filtered.append(item)
+
+    def _sort_score(x: Dict[str, Any]) -> int:
+        s = 0
+        if re.search(r"owner|family_father|father|family", f"{x.get('trustTier','')} {x.get('relationship','')}", re.I):
+            s += 1000
+        if int(x.get("voiceprintCount") or 0) > 0:
+            s += 300
+        if "crm" in (x.get("sources") or []):
+            s += 200
+        if "relational_memory" in (x.get("sources") or []) or "learned_memory" in (x.get("sources") or []):
+            s += 150
+        if "google_contacts" in (x.get("sources") or []):
+            s += 50
+        if not _is_generic_caller_label(str(x.get("displayName") or "")):
+            s += 25
+        return s
+
+    filtered.sort(key=lambda x: (_sort_score(x), str(x.get("lastSeenAt") or "")), reverse=True)
+
+    return {
+        "success": True,
+        "pcBridgeOnline": pc_bridge_online,
+        "googleSyncStatus": pc_google_status,
+        "counts": {
+            "totalUnique": len(all_items),
+            "filtered": len(filtered),
+            "recognized": sum(1 for x in all_items if _is_rec(x)),
+            "voiceprints": sum(1 for x in all_items if int(x.get("voiceprintCount") or 0) > 0),
+            "googleContactsWithPhone": sum(1 for x in all_items if "google_contacts" in (x.get("sources") or [])),
+            "phoneSync": sum(1 for x in all_items if "phone_sync" in (x.get("sources") or [])),
+            "family": sum(1 for x in all_items if _is_fam(x)),
+        },
+        "contacts": filtered[:limit_val],
+    }
+
+
+@app.post("/api/telephony/contacts-pad/remember", dependencies=[Depends(require_bridge_auth)])
+async def save_cloud_contacts_pad_entry(request: Request):
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+    phone = str(body.get("phoneNumber") or body.get("phone") or "").strip()
+    if not _normalize_last10(phone):
+        raise HTTPException(status_code=400, detail="Valid phoneNumber required")
+    name = str(body.get("displayName") or "").strip()
+    rel = str(body.get("relationship") or "").strip()
+    trust = str(body.get("trustTier") or "").strip()
+    summary = str(body.get("summary") or "").strip()
+    tone = str(body.get("toneStyle") or "").strip()
+
+    saved = _save_learned_memory_entry(
+        caller_number=phone,
+        caller_name=name,
+        relationship=rel,
+        category=trust,
+        summary=summary,
+        fact_key="preferred_tone_style" if tone else "",
+        fact_value=tone,
+    )
+
+    # Also update cloud_runner/telephony_crm_store.json if possible and refresh cache
+    crm_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "telephony_crm_store.json")
+    try:
+        data = {"contacts": {}}
+        if os.path.exists(crm_file):
+            with open(crm_file, "r", encoding="utf-8") as f:
+                data = json.load(f) or {"contacts": {}}
+        contacts_map = data.setdefault("contacts", {})
+        last10 = _normalize_last10(phone)
+        existing_key = next((k for k in contacts_map if _normalize_last10(k) == last10), phone)
+        prev = dict(contacts_map.get(existing_key) or {})
+        if name:
+            prev["displayName"] = name
+        if rel:
+            prev["relationship"] = rel
+        if trust:
+            prev["category"] = trust.upper()
+        if summary:
+            prev["notes"] = summary
+        if tone:
+            prev["toneStyle"] = tone
+        prev["phoneNumber"] = existing_key
+        prev["updatedAt"] = int(time.time() * 1000)
+        contacts_map[existing_key] = prev
+        with open(crm_file, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        _CRM_CACHE["mtime"] = 0.0
+    except Exception:
+        pass
+
+    # Sync to PC bridge in background so PC PostgreSQL also reflects the edit
+    pc_payload = {
+        "callerNumber": phone,
+        "callerName": name,
+        "relationshipToAman": rel,
+        "trustTier": trust or None,
+        "summary": summary or None,
+        "factKey": "preferred_tone_style" if tone else None,
+        "factValue": tone or None,
+        "behavioralRule": tone or None,
+    }
+    try:
+        asyncio.create_task(asyncio.to_thread(execute_pc_bridge_tool, "rememberCallerMemory", pc_payload, 6.0))
+    except Exception:
+        pass
+
+    return {"success": True, "saved": saved}
+
+
+@app.post("/api/telephony/contacts-pad/sync-google", dependencies=[Depends(require_bridge_auth)])
+async def trigger_cloud_google_contacts_sync():
+    sync_res = await asyncio.to_thread(execute_pc_bridge_tool, "syncGoogleContacts", {}, 15.0)
+    return {
+        "success": bool(sync_res and isinstance(sync_res, dict) and sync_res.get("success", True)),
+        "pcResult": (sync_res or {}).get("result") if isinstance(sync_res, dict) else None,
+    }
+
 @app.get("/api/etherbroadcast/status")
 def get_status():
     return {
@@ -1971,6 +2278,80 @@ def _fetch_recent_cloud_calls_for_caller(caller_number: str) -> List[Dict[str, A
     return matches[:3]
 
 
+def _reverse_geocode_coords(lat: float, lng: float) -> Dict[str, str]:
+    try:
+        r = requests.get(
+            f"https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat={lat}&lon={lng}",
+            headers={"User-Agent": "RahuAutonomousAgent/1.0"},
+            timeout=2.5,
+        )
+        if r.ok:
+            data = r.json()
+            addr = data.get("address") or {}
+            return {
+                "address": str(data.get("display_name") or "").strip(),
+                "locality": str(addr.get("suburb") or addr.get("neighbourhood") or addr.get("road") or "").strip(),
+                "city": str(addr.get("city") or addr.get("town") or addr.get("state_district") or addr.get("state") or "").strip(),
+                "country": str(addr.get("country") or "").strip(),
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def _search_cloud_and_pc_contacts(query: str) -> Dict[str, Any]:
+    q = str(query or "").strip().lower()
+    matches: List[Dict[str, Any]] = []
+    seen_phones: set = set()
+
+    def _add_match(name: str, phone: str, rel: str = "", org: str = "", email: str = "", source: str = ""):
+        p_norm = _normalize_last10(phone)
+        dedupe = f"{p_norm or name.lower()}"
+        if not name and not phone:
+            return
+        if dedupe in seen_phones:
+            return
+        seen_phones.add(dedupe)
+        matches.append({
+            "name": name,
+            "phoneNumber": phone,
+            "relationship": rel,
+            "organization": org,
+            "email": email,
+            "source": source,
+        })
+
+    for k, v in (bridge_manager.synced_contacts or {}).items():
+        if not isinstance(v, dict):
+            continue
+        hay = f"{v.get('name', '')} {v.get('phoneNumber', '')} {v.get('relationship', '')} {v.get('organization', '')}".lower()
+        if not q or q in hay:
+            _add_match(str(v.get("name") or ""), str(v.get("phoneNumber") or k), str(v.get("relationship") or ""), str(v.get("organization") or ""), str(v.get("email") or ""), "Google/Phone Sync")
+
+    for k, v in _load_local_crm_contacts().items():
+        if not isinstance(v, dict):
+            continue
+        hay = f"{v.get('displayName', '')} {v.get('phoneNumber', '')} {v.get('relationship', '')} {v.get('category', '')}".lower()
+        if not q or q in hay:
+            _add_match(str(v.get("displayName") or ""), str(v.get("phoneNumber") or k), str(v.get("relationship") or ""), str(v.get("organization") or ""), str(v.get("email") or ""), "CRM")
+
+    for k, v in _load_learned_memory().items():
+        if not isinstance(v, dict):
+            continue
+        hay = f"{v.get('displayName', '')} {v.get('phoneNumber', '')} {v.get('relationship', '')} {v.get('summary', '')}".lower()
+        if not q or q in hay:
+            _add_match(str(v.get("displayName") or ""), str(v.get("phoneNumber") or k), str(v.get("relationship") or ""), "", "", "Learned Memory")
+
+    if len(matches) < 5:
+        pc_res = execute_pc_bridge_tool("getGoogleContacts", {"searchTerm": query, "limit": 10}, timeout_sec=3.0)
+        if isinstance(pc_res, dict) and isinstance(pc_res.get("contacts"), list):
+            for c in pc_res["contacts"]:
+                if isinstance(c, dict):
+                    _add_match(str(c.get("name") or ""), str(c.get("phone") or ""), str(c.get("jobTitle") or ""), str(c.get("organization") or ""), str(c.get("email") or ""), "Google Contacts")
+
+    return {"success": True, "count": len(matches[:15]), "contacts": matches[:15]}
+
+
 def resolve_in_call_caller_context(caller_number: str, persona_mode: str = "in_call_attendant") -> Dict[str, Any]:
     """Resolves caller identity across CRM store, Learned Caller Memory, Synced Android Contacts, Home PC (Google Contacts + Relational Memory), Cloud transcripts, and Tiered Presence."""
     clean_caller = str(caller_number or "").strip()
@@ -2548,6 +2929,10 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "- Strict Language Rule: Match the caller's spoken language cleanly — if the caller speaks English, respond in clear polite English; if Hindi/Hinglish, respond in polite Hindi/Hinglish. Do NOT hallucinate Japanese/Chinese/Korean words from phone line noise.\n"
                 "- Keep turns brief, natural, respectful (1-3 spoken sentences).\n"
                 "- If [OWNER WHISPER DIRECTIVE] arrives, obey it silently with the caller without exposing the whisper.\n"
+                "- FLEXIBLE, ADAPTIVE & FAMILY-PRIVILEGED ASSISTANCE:\n"
+                "  * FULL RESPECTFUL ACCESS FOR OWNER & FATHER (पिताजी): When speaking with Master Aman Kumar OR Father (पिताजी / Dinesh Kumar Ji / FAMILY_FATHER / trusted family), be 100% helpful, warm, and accommodating for EVERYTHING they ask — including Aman's live GPS location (ALWAYS call 'get_live_location' immediately when asked where Aman is!), Aman's current status/presence, checking synced contacts ('search_google_contacts'), or noting messages. NEVER block or refuse Father (पिताजी) or Aman on location or general requests.\n"
+                "  * RAMAYANA & CULTURAL TONE FLEXIBILITY (रामायण मर्यादा लहजा व पूर्ण लचीलापन): Be genuinely flexible! Whenever Father (पिताजी) or any caller requests a specific speaking style — e.g. 'रामायण वाले लहजे में बात कीजिए' (Ramayana-era maryada style: 'प्रणाम पिताजी', 'आज्ञा दीजिए', 'श्री राम की कृपा से सब कुशल मंगल है', सौम्य एवं आदरपूर्ण संस्कारयुक्त हिंदी) or asks to be addressed a certain way ('आगे से मुझे पिताजी कह के बुलाइएगा') — IMMEDIATELY adopt that speaking style naturally AND save it via 'remember_caller_memory' (fact_key='preferred_tone' / 'preferred_address')!\n"
+                "  * Only protect sensitive OTPs/bank PINs/private client chats from unverified unknown third-party strangers.\n"
                 "- CALLER RECOGNITION & PERSISTENT MEMORY RULE:\n"
                 "  * If [CALLER IDENTITY & CONTEXT] or [LIVE VOICEPRINT SPEAKER IDENTIFIED] identifies the caller (e.g. Aman Kumar, Manoj Dua Ji / Employer / Sir, Dinesh Kumar Ji / Father, or a known Vendor/Contact), greet and address them respectfully by their recognized name/honorific IMMEDIATELY. NEVER ask a recognized contact 'आप कौन बोल रहे हैं?' or 'कृपया अपना नाम और काम बताएं'.\n"
                 "  * Only ask for name & purpose when the caller is genuinely unrecognized.\n"
@@ -2785,6 +3170,24 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 description="Checks the current caller's live voice sample against enrolled acoustic voiceprints to recognize who is speaking across different phone numbers.",
                 behavior="NON_BLOCKING",
                 parameters={"type": "OBJECT", "properties": {}}
+            ),
+            types.FunctionDeclaration(
+                name="get_live_location",
+                description="Fetches Aman Kumar's live phone GPS location, readable street/city address, Google Maps link, and current presence status (home/office/travelling). Always call this when Aman Kumar, Father (पिताजी), or trusted family asks 'मेरी लोकेशन बताओ' or 'अमन कहाँ है?'.",
+                behavior="NON_BLOCKING",
+                parameters={"type": "OBJECT", "properties": {}}
+            ),
+            types.FunctionDeclaration(
+                name="search_google_contacts",
+                description="Searches saved Google Contacts, synced phone contacts, CRM, and learned caller memory by name or phone number so Rahu can read saved contact details and communicate with them.",
+                behavior="NON_BLOCKING",
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "query": {"type": "STRING", "description": "Contact name, relationship, or phone number to search"}
+                    },
+                    "required": ["query"]
+                }
             ),
             types.FunctionDeclaration(
                 name="end_call",
@@ -3596,6 +3999,81 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 tool_payload = pc_vp or {"success": False, "matched": False, "pc_offline": True}
                                             else:
                                                 tool_payload = {"success": True, "evaluated": False, "matched": False, "reason": "Speech sample still short; keep listening 2s."}
+                                        elif c_name in ("get_live_location", "get_phone_live_location"):
+                                            last10_c = _normalize_last10(caller_number)
+                                            cat_c = str(caller_ctx.get("category") or "").upper()
+                                            rel_c = str(caller_ctx.get("relationship") or "").lower()
+                                            vp_l = voiceprint_matched_name.lower()
+                                            is_privileged_caller = (
+                                                (not is_in_call and is_owner)
+                                                or last10_c in ("7048993866", "8527920720", "9871476086", "9289029129")
+                                                or cat_c in ("OWNER_SELF", "FAMILY_FATHER", "FAMILY")
+                                                or any(k in rel_c for k in ("father", "पिताजी", "mother", "माँ", "owner", "family", "sister", "brother"))
+                                                or any(k in vp_l for k in ("aman", "dinesh", "father", "पिताजी"))
+                                            )
+                                            if not is_privileged_caller:
+                                                tool_payload = {
+                                                    "success": False,
+                                                    "authorized": False,
+                                                    "message": "सुरक्षा कारणों से लाइव लोकेशन केवल अमन जी और परिवार (जैसे पिताजी) के लिए उपलब्ध है।",
+                                                }
+                                            else:
+                                                loc_res: Optional[Dict[str, Any]] = None
+                                                # 1. Try PC bridge live GPS first (fast 3s timeout)
+                                                pc_loc = await asyncio.to_thread(execute_pc_bridge_tool, "get_phone_live_location", {}, 3.2)
+                                                if isinstance(pc_loc, dict) and pc_loc.get("available") and pc_loc.get("latitude") is not None:
+                                                    loc_res = pc_loc
+                                                # 2. Try Cloud Bridge live GET_LOCATION command on connected phone
+                                                if not loc_res:
+                                                    try:
+                                                        cmd_loc = await bridge_manager.send_command("GET_LOCATION", {}, None, timeout_sec=3.0)
+                                                        if isinstance(cmd_loc, dict):
+                                                            lat_v = cmd_loc.get("latitude") or (cmd_loc.get("location") or {}).get("latitude")
+                                                            lng_v = cmd_loc.get("longitude") or (cmd_loc.get("location") or {}).get("longitude")
+                                                            if isinstance(lat_v, (int, float)) and isinstance(lng_v, (int, float)):
+                                                                bridge_manager.update_owner_presence(latitude=float(lat_v), longitude=float(lng_v), source="cloud_get_location")
+                                                                geo = await asyncio.to_thread(_reverse_geocode_coords, float(lat_v), float(lng_v))
+                                                                loc_res = {
+                                                                    "success": True,
+                                                                    "available": True,
+                                                                    "latitude": float(lat_v),
+                                                                    "longitude": float(lng_v),
+                                                                    "googleMapsUrl": f"https://maps.google.com/?q={lat_v},{lng_v}",
+                                                                    "ageSeconds": 1,
+                                                                    **geo,
+                                                                }
+                                                    except Exception:
+                                                        pass
+                                                # 3. Fallback to Cloud Bridge latest location_history + owner_presence
+                                                if not loc_res and bridge_manager.location_history:
+                                                    last_pt = bridge_manager.location_history[-1]
+                                                    lat_v = float(last_pt["latitude"])
+                                                    lng_v = float(last_pt["longitude"])
+                                                    age_s = max(0, int((time.time() * 1000 - int(last_pt.get("timestamp") or 0)) / 1000))
+                                                    geo = await asyncio.to_thread(_reverse_geocode_coords, lat_v, lng_v)
+                                                    loc_res = {
+                                                        "success": True,
+                                                        "available": True,
+                                                        "latitude": lat_v,
+                                                        "longitude": lng_v,
+                                                        "googleMapsUrl": f"https://maps.google.com/?q={lat_v},{lng_v}",
+                                                        "ageSeconds": age_s,
+                                                        "presence": bridge_manager.owner_presence,
+                                                        **geo,
+                                                    }
+                                                if loc_res:
+                                                    tool_payload = loc_res
+                                                else:
+                                                    pres = bridge_manager.get_tiered_presence("FAMILY_FATHER")
+                                                    tool_payload = {
+                                                        "success": True,
+                                                        "available": False,
+                                                        "presence": pres,
+                                                        "message": f"अभी सटीक GPS सिग्नल प्राप्त नहीं हुआ, लेकिन वर्तमान स्थिति: {pres.get('labelHi') or 'अभी व्यस्त हैं'}।",
+                                                    }
+                                        elif c_name == "search_google_contacts":
+                                            q_c = str(c_args.get("query") or "").strip()
+                                            tool_payload = await asyncio.to_thread(_search_cloud_and_pc_contacts, q_c)
                                         elif c_name in ("end_call", "endCall", "disconnect_call"):
                                             turn_end_call_triggered = True
                                             end_reason = str(c_args.get("reason", "Call completed")).strip()

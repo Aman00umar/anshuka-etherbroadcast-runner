@@ -400,13 +400,22 @@ class CloudDeviceBridgeManager:
                 "spokenGuidance": "PRIVACY RULE: Caller is external/unverified. NEVER disclose Aman Ji's home, work, or travel location. Only state Aman Ji is busy/unavailable and will call back.",
                 "updatedAt": updated_at,
             }
+        is_immediate_family = ("OWNER" in cat) or ("FAMILY_FATHER" in cat) or ("FAMILY" in cat) or ("FATHER" in cat)
         return {
             "status": st,
             "shareLocationStatus": True,
+            "latitude": self.owner_presence.get("latitude"),
+            "longitude": self.owner_presence.get("longitude"),
+            "labelHi": self.owner_presence.get("labelHi"),
+            "labelEn": self.owner_presence.get("labelEn"),
+            "speedMps": self.owner_presence.get("speedMps"),
             "spokenGuidance": (
+                f"IMMEDIATE FAMILY / OWNER PRESENCE ALLOWED ({cat}): Aman Ji's location status is "
+                f"'{self.owner_presence.get('labelHi')}' ({self.owner_presence.get('labelEn')}). "
+                "If Pitaji or Aman Ji asks for live location, call get_live_location and tell them respectfully in plain Hindi."
+                if is_immediate_family else
                 f"TRUSTED CALLER PRESENCE: You may tell this trusted caller ({cat}) that Aman Ji is "
-                f"'{self.owner_presence.get('labelHi')}' ({self.owner_presence.get('labelEn')}) and will call back shortly. "
-                "NEVER reveal raw GPS coordinates or street addresses."
+                f"'{self.owner_presence.get('labelHi')}' ({self.owner_presence.get('labelEn')}) and will call back shortly."
             ),
             "updatedAt": updated_at,
         }
@@ -1546,16 +1555,36 @@ def render_telephony_dashboard_html() -> str:
     .b-red { background: #dc2626; }
     .b-slate { background: #334155; }
     pre { background: #020617; border: 1px solid #1e293b; border-radius: 10px; padding: 12px; font-size: 12px; overflow: auto; max-height: 240px; white-space: pre-wrap; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 14px; }
+    .tab-btn { flex: 1; background: #0f172a; border: 1px solid #1e293b; color: #94a3b8; padding: 10px; border-radius: 10px; font-weight: 700; cursor: pointer; }
+    .tab-btn.active { background: #0284c7; border-color: #38bdf8; color: #fff; }
+    .cp-list { display: flex; flex-direction: column; gap: 10px; max-height: 520px; overflow-y: auto; }
+    .cp-item { background: #0f172a; border: 1px solid #1e293b; border-radius: 12px; padding: 12px; }
+    .cp-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+    .cp-name { font-size: 15px; font-weight: 700; color: #f8fafc; }
+    .cp-phone { font-size: 13px; color: #38bdf8; font-family: monospace; margin-top: 2px; }
+    .cp-meta { font-size: 12px; color: #94a3b8; margin-top: 6px; line-height: 1.4; }
+    .cp-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+    .chip { font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 999px; background: #1e293b; color: #cbd5e1; border: 1px solid #334155; }
+    .chip.fam { background: rgba(245,158,11,0.16); color: #fcd34d; border-color: rgba(245,158,11,0.4); }
+    .chip.vp { background: rgba(168,85,247,0.16); color: #d8b4fe; border-color: rgba(168,85,247,0.4); }
+    .chip.g { background: rgba(34,197,94,0.14); color: #86efac; border-color: rgba(34,197,94,0.35); }
+    .hidden { display: none; }
   </style>
 </head>
 <body>
   <div class="card">
     <h1>🛰️ राहु 24/7 क्लाउड टेलीफोनी (Render + Cloudflare)</h1>
-    <div class="sub">Zero PC Dependency — आपका पीसी बंद होने पर भी मोबाइल कॉल, Gemini Live वॉयस AI और ADB ब्रिज सक्रिय रहते हैं।</div>
+    <div class="sub">Zero PC Dependency — आपका पीसी बंद होने पर भी मोबाइल कॉल, Gemini Live वॉयस AI, Contact Pad और Google Contacts सक्रिय रहते हैं।</div>
     <div class="row">
       <input id="secretInput" type="password" placeholder="Device Bridge Secret दर्ज करें" />
       <button class="b-slate" onclick="saveSecret()">सेव & कनेक्ट</button>
     </div>
+    <div class="tabs">
+      <button id="tabLive" class="tab-btn active" onclick="switchTab('live')">📞 लाइव कॉल & डिवाइस</button>
+      <button id="tabPad" class="tab-btn" onclick="switchTab('pad')">📇 Contact Pad (संपर्क याददाश्त)</button>
+    </div>
+    <div id="livePane">
     <div class="badges">
       <span id="onlineBadge" class="badge bad">○ जांच जारी...</span>
       <span id="rootBadge" class="badge">Root: --</span>
@@ -1584,13 +1613,56 @@ def render_telephony_dashboard_html() -> str:
       <button class="b-indigo" onclick="sendWhisper()">🤫 निर्देश भेजें</button>
     </div>
     <pre id="logOut">स्थिति लोड हो रही है...</pre>
+    </div>
+    <div id="padPane" class="hidden">
+      <div class="badges" id="cpStats">
+        <span class="badge">कुल नंबर: --</span>
+      </div>
+      <div class="row">
+        <input id="cpSearch" type="text" placeholder="नाम, नंबर, रिश्ता या नोट खोजें..." oninput="renderContacts()" />
+        <select id="cpFilter" onchange="loadContactsPad()" style="background:#1e293b;color:#f8fafc;border:1px solid #334155;border-radius:8px;padding:10px;font-size:13px;">
+          <option value="all">सभी स्रोत</option>
+          <option value="recognized">पहचाने गए (Memory/CRM)</option>
+          <option value="family">परिवार / VIP</option>
+          <option value="voiceprint">Voiceprint</option>
+          <option value="google">Google Contacts</option>
+          <option value="phone_sync">Phone Sync</option>
+        </select>
+        <button class="b-teal" onclick="syncGoogleNow()">🔄 Google Sync</button>
+      </div>
+      <div class="box" style="margin-bottom:12px;">
+        <div class="lbl">नया नंबर / याददाश्त / लहजा जोड़ें या अपडेट करें</div>
+        <div class="row" style="margin-bottom:8px;">
+          <input id="remPhone" type="tel" placeholder="फोन नंबर (+91...)" />
+          <input id="remName" type="text" placeholder="नाम (जैसे: पिताजी / दिनेश जी)" />
+        </div>
+        <div class="row" style="margin-bottom:8px;">
+          <input id="remRel" type="text" placeholder="रिश्ता (जैसे: FAMILY_FATHER / Client)" />
+          <input id="remTone" type="text" placeholder="लहजा (जैसे: रामायण मर्यादा लहजा)" />
+        </div>
+        <div class="row" style="margin-bottom:0;">
+          <input id="remNote" type="text" placeholder="विशेष नोट / सारांश..." />
+          <button class="b-blue" onclick="saveContactMemory()">💾 याद रखें</button>
+        </div>
+      </div>
+      <div class="cp-list" id="cpList"><div class="sub">Contact Pad लोड हो रहा है...</div></div>
+    </div>
   </div>
   <script>
     const keyStore = 'rahu_bridge_secret';
+    let allContactsCache = [];
     document.getElementById('secretInput').value = sessionStorage.getItem(keyStore) || '';
+    function switchTab(t) {
+      document.getElementById('livePane').classList.toggle('hidden', t !== 'live');
+      document.getElementById('padPane').classList.toggle('hidden', t !== 'pad');
+      document.getElementById('tabLive').classList.toggle('active', t === 'live');
+      document.getElementById('tabPad').classList.toggle('active', t === 'pad');
+      if (t === 'pad') loadContactsPad();
+    }
     function saveSecret() {
       sessionStorage.setItem(keyStore, document.getElementById('secretInput').value.trim());
       refresh();
+      if (!document.getElementById('padPane').classList.contains('hidden')) loadContactsPad();
     }
     function hdrs() {
       const s = sessionStorage.getItem(keyStore) || '';
@@ -1649,6 +1721,91 @@ def render_telephony_dashboard_html() -> str:
       const text = document.getElementById('whisperTxt').value.trim();
       if (!text) return;
       document.getElementById('logOut').textContent = JSON.stringify(await api('/whisper', 'POST', { text }), null, 2);
+    }
+    async function loadContactsPad() {
+      const cat = document.getElementById('cpFilter').value || 'all';
+      const box = document.getElementById('cpList');
+      try {
+        const res = await fetch('/api/telephony/contacts-pad?category=' + encodeURIComponent(cat) + '&limit=300', { headers: hdrs() });
+        const data = await res.json();
+        if (!data.success) {
+          box.innerHTML = '<div class="sub">' + (data.detail || data.error || 'Secret दर्ज करें') + '</div>';
+          return;
+        }
+        const c = data.counts || {};
+        document.getElementById('cpStats').innerHTML =
+          '<span class="badge ok">कुल: ' + (c.totalUnique || 0) + '</span>' +
+          '<span class="badge">पहचाने गए: ' + (c.recognized || 0) + '</span>' +
+          '<span class="badge">Voiceprints: ' + (c.voiceprints || 0) + '</span>' +
+          '<span class="badge">Google: ' + (c.googleContactsWithPhone || c.googleContacts || 0) + '</span>' +
+          '<span class="badge">Phone Sync: ' + (c.phoneSync || 0) + '</span>';
+        allContactsCache = Array.isArray(data.contacts) ? data.contacts : [];
+        renderContacts();
+      } catch (e) {
+        box.innerHTML = '<div class="sub">' + e.message + '</div>';
+      }
+    }
+    function renderContacts() {
+      const q = (document.getElementById('cpSearch').value || '').trim().toLowerCase();
+      const list = allContactsCache.filter((item) => {
+        if (!q) return true;
+        return [item.displayName, item.phone, item.relationship, item.summary, item.toneStyle, item.email]
+          .join(' ').toLowerCase().includes(q);
+      });
+      const box = document.getElementById('cpList');
+      if (!list.length) {
+        box.innerHTML = '<div class="sub">कोई संपर्क नहीं मिला।</div>';
+        return;
+      }
+      box.innerHTML = list.map((item) => {
+        const chips = (item.sources || []).map((s) => {
+          const cls = s === 'voiceprint' ? 'vp' : s === 'google_contacts' ? 'g' : '';
+          return '<span class="chip ' + cls + '">' + s + '</span>';
+        }).join('');
+        const famChip = /family|owner|father/i.test((item.trustTier || '') + ' ' + (item.relationship || ''))
+          ? '<span class="chip fam">VIP/परिवार</span>' : '';
+        const esc = (v) => String(v || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+        return '<div class="cp-item"><div class="cp-top"><div>' +
+          '<div class="cp-name">' + esc(item.displayName) + '</div>' +
+          '<div class="cp-phone">' + esc(item.phone) + (item.relationship ? ' • ' + esc(item.relationship) : '') + '</div>' +
+          '</div><div style="display:flex;gap:6px;">' +
+          '<button class="b-blue" style="padding:6px 10px;font-size:12px;" onclick="quickDial(\'' + esc(item.phone) + '\')">📞</button>' +
+          '<button class="b-slate" style="padding:6px 10px;font-size:12px;" onclick="fillEdit(\'' + esc(item.phone) + '\',\'' + esc(item.displayName) + '\',\'' + esc(item.relationship) + '\',\'' + esc(item.toneStyle) + '\',\'' + esc(item.summary) + '\')">✏️</button>' +
+          '</div></div>' +
+          (item.toneStyle ? '<div class="cp-meta">🎭 <b>लहजा:</b> ' + esc(item.toneStyle) + '</div>' : '') +
+          (item.summary ? '<div class="cp-meta">📝 ' + esc(item.summary) + '</div>' : '') +
+          '<div class="cp-chips">' + famChip + chips + '</div></div>';
+      }).join('');
+    }
+    function quickDial(num) {
+      document.getElementById('dialNum').value = num;
+      switchTab('live');
+      dialCall();
+    }
+    function fillEdit(phone, name, rel, tone, note) {
+      document.getElementById('remPhone').value = phone;
+      document.getElementById('remName').value = name;
+      document.getElementById('remRel').value = rel;
+      document.getElementById('remTone').value = tone;
+      document.getElementById('remNote').value = note;
+      document.getElementById('padPane').scrollTo({ top: 0, behavior: 'smooth' });
+    }
+    async function saveContactMemory() {
+      const phone = document.getElementById('remPhone').value.trim();
+      if (!phone) return;
+      const body = {
+        phoneNumber: phone,
+        displayName: document.getElementById('remName').value.trim(),
+        relationship: document.getElementById('remRel').value.trim(),
+        toneStyle: document.getElementById('remTone').value.trim(),
+        summary: document.getElementById('remNote').value.trim()
+      };
+      await fetch('/api/telephony/contacts-pad/remember', { method: 'POST', headers: hdrs(), body: JSON.stringify(body) });
+      await loadContactsPad();
+    }
+    async function syncGoogleNow() {
+      await fetch('/api/telephony/contacts-pad/sync-google', { method: 'POST', headers: hdrs() });
+      await loadContactsPad();
     }
     setInterval(refresh, 4000);
     refresh();
