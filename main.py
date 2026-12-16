@@ -3634,7 +3634,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                     return False
                 return bool(
                     re.search(
-                        r"(?:मैं|मैंने|हम|हमने|राहु|i(?:'m| am|'ve| have))\s+(?:कॉल|सेशन|लाइव\s*(?:मोड|कॉल|सेशन)|फोन|call|session|line)\s+(?:अभी\s+)?(?:डिस्कनेक्ट|काट|कट|बंद|समाप्त|disconnect|disconnected|end|ended|hang\s*up|hung\s*up)\s+(?:कर\s+रही\s+हूँ|कर\s+रहा\s+हूँ|कर\s+रहे\s+हैं|कर\s+दिया\s+(?:है)?|कर\s+दी\s+(?:है)?|रही\s+हूँ|रहा\s+हूँ)?",
+                        r"(?:मैं|मैंने|हम|हमने|राहु|i(?:'m| am|'ve| have))\s+(?:कॉल|सेशन|लाइव\s*(?:मोड|कॉल|सेशन)|फोन|call|session|line)\s+(?:अभी\s+)?(?:डिस्कनेक्ट|काट|कट|बंद|समाप्त|disconnect|disconnected|end|ended|hang\s*up|hung\s*up)\s+(?:कर\s+रही\s+(?:हूँ|हूं)|कर\s+रहा\s+(?:हूँ|हूं)|कर\s+रहे\s+हैं|कर\s+दिया\s+(?:है)?|कर\s+दी\s+(?:है)?|रही\s+(?:हूँ|हूं)|रहा\s+(?:हूँ|हूं))?",
                         norm,
                         re.IGNORECASE,
                     )
@@ -3644,7 +3644,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                         re.IGNORECASE,
                     )
                     or re.search(
-                        r"(?:कॉल|सेशन|फोन)\s+(?:डिस्कनेक्ट|काट|कट|बंद|समाप्त)\s+(?:कर\s+(?:रही|रहा)\s+हूँ|कर\s+दिया(?:\s+है)?|कर\s+दी(?:\s+गई)?(?:\s+है)?|कर\s+रहे\s+हैं|हो\s+गई(?:\s+है)?)",
+                        r"(?:कॉल|सेशन|फोन)\s+(?:डिस्कनेक्ट|काट|कट|बंद|समाप्त)\s+(?:कर\s+(?:रही|रहा)\s+(?:हूँ|हूं)|कर\s+दिया(?:\s+है)?|कर\s+दी(?:\s+गई)?(?:\s+है)?|कर\s+रहे\s+हैं|हो\s+गई(?:\s+है)?)",
                         norm,
                         re.IGNORECASE,
                     )
