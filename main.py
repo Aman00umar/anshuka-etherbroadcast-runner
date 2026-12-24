@@ -3430,16 +3430,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
             )
             if caller_ctx_block:
                 in_call_header += f"\n{caller_ctx_block}\n"
-            if voice_switch_notice:
-                sw_ctx = ""
-                if recent_dialogue_turns:
-                    sw_ctx = " Recent context: " + " | ".join(recent_dialogue_turns[-6:])
-                await session.send_client_content(
-                    turns=[types.Content(role="user", parts=[types.Part(text=f"[LIVE VOICE SWITCH COMPLETE]: {voice_switch_notice}{sw_ctx}")])],
-                    turn_complete=True,
-                )
-                voice_switch_notice = ""
-            elif persona_mode == "in_call_copilot":
+            if persona_mode == "in_call_copilot":
                 in_call_header += (
                     "- CO-PILOT PASSIVE MODE: Master Aman himself answered this call and is speaking. Stay COMPLETELY SILENT while he talks unless explicitly addressed or unmuted!\n"
                 )
@@ -4178,9 +4169,9 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                     )
                 elif is_owner:
                     greeting_prompt = (
-                        "[SYSTEM DIRECTIVE: SPOKEN OWNER BRIEFING] Master Aman Kumar has connected from his mobile device. "
-                        "Speak immediately aloud in Hindi with commanding warmth and crisp audio (1-2 short sentences): "
-                        "'नमस्ते अमन जी! राहु ऑटोनॉमस वॉयस कोर रेंडर और क्लाउडफ्लेयर क्लाउड पर 24/7 सक्रिय है। आज के लिए क्या निर्देश हैं?'"
+                        "[SYSTEM DIRECTIVE: SPOKEN OWNER BRIEFING] Master Aman Kumar has connected. "
+                        "Speak immediately in warm, natural conversational Hindi (1 short sentence, NEVER mention Render, Cloudflare, or Cloud Renderer): "
+                        "'नमस्ते अमन जी! मैं राहु बोल रहा हूँ, बताइए आज क्या करना है?'"
                     )
                     await session.send_client_content(
                         turns=[types.Content(role="user", parts=[types.Part(text=greeting_prompt)])],
