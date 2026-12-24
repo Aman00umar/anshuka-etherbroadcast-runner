@@ -104,8 +104,8 @@ class CloudDeviceBridgeManager:
         self.location_history: List[Dict[str, Any]] = []
         self.owner_presence: Dict[str, Any] = {
             "status": "UNKNOWN",
-            "labelHi": "अभी व्यस्त हैं",
-            "labelEn": "currently busy",
+            "labelHi": "राहु ऑनलाइन व सक्रिय हैं",
+            "labelEn": "Rahu is online and handling calls",
             "source": "default",
             "updatedAt": 0,
         }
@@ -227,8 +227,8 @@ class CloudDeviceBridgeManager:
             "AT_HOME": ("अभी घर पर हैं", "at home"),
             "AT_WORK": ("अभी ऑफिस / जॉब पर हैं", "at work"),
             "TRAVELLING": ("अभी रास्ते में / ट्रैवल कर रहे हैं", "travelling right now"),
-            "OUTSIDE_LOCAL": ("अभी बाहर किसी काम में हैं", "currently out"),
-            "UNKNOWN": ("अभी व्यस्त हैं", "currently busy"),
+            "OUTSIDE_LOCAL": ("बाहर किसी कार्य में हैं", "currently out"),
+            "UNKNOWN": ("उपलब्ध व सक्रिय", "available"),
         }
         d_hi, d_en = defaults.get(resolved_status, defaults["UNKNOWN"])
         self.owner_presence = {
