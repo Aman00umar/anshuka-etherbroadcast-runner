@@ -2583,6 +2583,65 @@ def fetch_facebook_direct_updates(limit: int = 5) -> Dict[str, Any]:
 _GMAIL_TOKEN_CACHE: Dict[str, Any] = {"access_token": None, "expires_at": 0.0}
 _GMAIL_IGNORE_CLOUD_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gmail_ignore_rules_cloud.json")
 _WA_CLOUD_INBOX_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "whatsapp_cloud_inbox.json")
+_VOICE_PREF_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "voice_preferences.json")
+
+_VALID_LIVE_VOICES = {
+    "puck": ("Puck", "Male (Natural & Conversational)"),
+    "charon": ("Charon", "Male (Deep & Calm)"),
+    "fenrir": ("Fenrir", "Male (Strong & Energetic)"),
+    "orus": ("Orus", "Male (Firm & Executive)"),
+    "aoede": ("Aoede", "Female (Warm & Expressive)"),
+    "kore": ("Kore", "Female (Clear & Crisp)"),
+    "leda": ("Leda", "Female (Soft & Gentle)"),
+    "zephyr": ("Zephyr", "Female (Bright & Friendly)"),
+}
+
+
+def _resolve_voice_name(raw_voice: str) -> str:
+    txt = str(raw_voice or "").strip().lower()
+    if not txt:
+        return "Puck"
+    for key, (canon, _) in _VALID_LIVE_VOICES.items():
+        if key in txt:
+            return canon
+    if any(k in txt for k in ("deep", "heavy", "गंभीर", "भारी", "charon")):
+        return "Charon"
+    if any(k in txt for k in ("strong", "bold", "energetic", "दमदार", "तेज")):
+        return "Fenrir"
+    if any(k in txt for k in ("firm", "executive", "boss")):
+        return "Orus"
+    if any(k in txt for k in ("soft", "gentle", "नरम", "मीठी")):
+        return "Leda"
+    if any(k in txt for k in ("bright", "cheerful")):
+        return "Zephyr"
+    if any(k in txt for k in ("female", "woman", "girl", "फीमेल", "महिला", "लड़की", "स्त्री")):
+        return "Aoede"
+    if any(k in txt for k in ("male", "man", "boy", "मेल", "पुरुष", "लड़का", "default", "डिफ़ॉल्ट")):
+        return "Puck"
+    return "Puck"
+
+
+def _load_default_voice() -> str:
+    try:
+        if os.path.exists(_VOICE_PREF_FILE):
+            with open(_VOICE_PREF_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                v = str(data.get("voiceName") or "").strip()
+                if v:
+                    return _resolve_voice_name(v)
+    except Exception:
+        pass
+    return "Puck"
+
+
+def _save_default_voice(voice_name: str) -> str:
+    canon = _resolve_voice_name(voice_name)
+    try:
+        with open(_VOICE_PREF_FILE, "w", encoding="utf-8") as f:
+            json.dump({"voiceName": canon, "updatedAt": int(time.time())}, f, indent=2)
+    except Exception:
+        pass
+    return canon
 
 
 def get_gmail_access_token() -> Optional[str]:
@@ -2998,6 +3057,7 @@ _LIVE_TOOL_META = {
     "transfer_to_master": ("telephony", "Calls & SMS", "Call Control", "कॉल अमन जी को हैंडओवर कर रहा है..."),
     "resume_ai": ("telephony", "Calls & SMS", "Call Control", "AI वॉइस कंट्रोल वापस ले रहा है..."),
     "merge_conference_call": ("telephony", "Calls & SMS", "Conference", "कॉन्फ़्रेंस कॉल मर्ज कर रहा है..."),
+    "switch_voice": ("system", "Voice Persona", "Live Audio", "आवाज़ स्विच कर रहा है..."),
     "end_call": ("telephony", "Calls & SMS", "Call Control", "कॉल समाप्त कर रहा है..."),
     "lookup_caller_context": ("telephony", "Contacts & Memory", "CRM + Contacts", "कॉलर का संपर्क और पिछला संदर्भ देख रहा है..."),
     "sync_google_contacts": ("google", "Google Contacts", "People API + CRM", "Google Contacts को कॉलर-ID डेटाबेस के साथ सिंक कर रहा है..."),
@@ -3210,7 +3270,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
         return
 
     client = genai.Client(api_key=api_key.strip(), http_options={"api_version": "v1alpha"})
-    voice_name = "Aoede"
+    voice_name = _load_default_voice()
     system_instruction = (
         "You are Rahu Autonomous Voice Core (राहु ऑटोनॉमस वॉयस कोर), the sovereign, loyal personal AI assistant for Master Aman Kumar.\n"
         "Core Directives:\n"
@@ -3270,7 +3330,13 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
             init_data = await asyncio.wait_for(websocket.receive_text(), timeout=3.0)
             init_json = json.loads(init_data)
             if init_json.get("type") == "init":
-                voice_name = init_json.get("voiceName") or voice_name
+                raw_init_voice = str(init_json.get("voiceName") or "").strip()
+                if os.path.exists(_VOICE_PREF_FILE):
+                    voice_name = _load_default_voice()
+                elif raw_init_voice and raw_init_voice.lower() != "aoede":
+                    voice_name = _resolve_voice_name(raw_init_voice)
+                else:
+                    voice_name = _load_default_voice()
                 is_owner = bool(init_json.get("isOwner", True))
                 persona_mode = str(init_json.get("personaMode", "owner"))
                 background_standby = bool(init_json.get("backgroundStandby", False))
@@ -3364,7 +3430,16 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
             )
             if caller_ctx_block:
                 in_call_header += f"\n{caller_ctx_block}\n"
-            if persona_mode == "in_call_copilot":
+            if voice_switch_notice:
+                sw_ctx = ""
+                if recent_dialogue_turns:
+                    sw_ctx = " Recent context: " + " | ".join(recent_dialogue_turns[-6:])
+                await session.send_client_content(
+                    turns=[types.Content(role="user", parts=[types.Part(text=f"[LIVE VOICE SWITCH COMPLETE]: {voice_switch_notice}{sw_ctx}")])],
+                    turn_complete=True,
+                )
+                voice_switch_notice = ""
+            elif persona_mode == "in_call_copilot":
                 in_call_header += (
                     "- CO-PILOT PASSIVE MODE: Master Aman himself answered this call and is speaking. Stay COMPLETELY SILENT while he talks unless explicitly addressed or unmuted!\n"
                 )
@@ -3398,6 +3473,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "  * Rooted SIM Call Summaries & Voice Recordings (Jio or ANY rooted SIM): call 'get_rooted_call_summaries' whenever Aman asks what calls Rahu attended or asks for call summaries/recordings.\n"
                 "  * Live Location, Travel & Home/Office Zone Analysis: call 'analyze_owner_location_patterns' whenever Aman asks where he has been travelling, what his frequent night (home) vs day (office) zones are, or to auto-configure presence zones.\n"
                 "  * SutraDev Headless Coding Engine (UI-less conversational engineering): call 'sutradev_get_status', 'sutradev_execute_tool' (read_file / apply_patch / run_shell with automatic pre-write checkpoints), 'sutradev_verify_build', or 'sutradev_rollback_checkpoint' whenever Aman asks to inspect code, build/fix features, verify tests, or roll back changes.\n"
+                "  * Voice Switching ('switch_voice'): Your default voice is Male ('Puck'). Whenever Master Aman or a caller asks you to change/switch your voice (e.g., 'आवाज़ बदलो', 'दूसरी मेल वॉइस में बोलो', 'फीमेल वॉइस में बोलो', 'heavy/deep voice रखो', 'Charon/Fenrir/Orus/Aoede वॉइस लगाओ'), IMMEDIATELY call 'switch_voice'.\n"
                 "  * Scheduled Callbacks / Timers (1 hour, 2 hours, etc.) & Calling Aman's Secondary Number: call 'schedule_recall' (supports delivery_mode='in_app' or 'cellular_sim' + target_phone) OR 'call_owner_phone' for an immediate SIM call to Aman's alternate number.\n"
                 "  * Disconnecting Live Mode or Active Phone/Jio Calls ('end_call'): Whenever Aman asks to cut, hang up, stop live mode, or disconnect ('call cut kar dijiye', 'call disconnect karo', 'live mode band karo', 'bye'), deliver a short closing line and IMMEDIATELY invoke 'end_call'. NEVER verbally state 'मैं कॉल डिस्कनेक्ट कर रही हूँ' without invoking 'end_call' (use target='cellular' ONLY if dropping a SIM call while keeping in-app live mode open; default target='all')."
                 + ctx_notes
@@ -3594,6 +3670,25 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                     "properties": {
                         "minutes": {"type": "INTEGER", "description": "Movement history window in minutes (default: 15)"}
                     }
+                }
+            ),
+            types.FunctionDeclaration(
+                name="switch_voice",
+                description="Switches Rahu's live speaking voice immediately mid-call or mid-conversation without disconnecting. Male voices: 'Puck' (default natural male), 'Charon' (deep calm male), 'Fenrir' (strong energetic male), 'Orus' (firm executive male). Female voices: 'Aoede' (warm female), 'Kore' (clear female), 'Leda' (soft female), 'Zephyr' (bright female). Call this whenever asked to change voice, speak in male/female voice, or switch to a deeper/softer tone.",
+                behavior="NON_BLOCKING",
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "voice_name": {
+                            "type": "STRING",
+                            "description": "Target voice name or style: 'Puck', 'Charon', 'Fenrir', 'Orus', 'Aoede', 'Kore', 'Leda', 'Zephyr', or 'male'/'female'/'deep'/'soft'"
+                        },
+                        "persist_as_default": {
+                            "type": "BOOLEAN",
+                            "description": "Whether to save this voice as the default for future calls/sessions (default: true)"
+                        }
+                    },
+                    "required": ["voice_name"]
                 }
             ),
             types.FunctionDeclaration(
@@ -3969,6 +4064,9 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
         last_ai_turn_ts = 0.0
         ai_currently_speaking = False
         pending_caller_nudge_sent = False
+        voice_switch_requested = False
+        voice_switch_notice = ""
+        recent_dialogue_turns: List[str] = []
 
         async def _run_live_voiceprint_check(pcm_snapshot: bytes, sess_obj: Any) -> None:
             nonlocal voiceprint_matched_name, voiceprint_matched_id
@@ -4014,878 +4112,919 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                     except Exception:
                         pass
 
-        async with _connect_with_no_interruption_fallback() as session:
-            print(f"[GeminiLive Cloud Runner] Live session established (voice={voice_name}, mode={persona_mode}, caller={caller_number or 'none'})")
-            await websocket.send_text(json.dumps({"type": "session_established", "voiceName": voice_name, "personaMode": persona_mode}))
-            await websocket.send_text(json.dumps({"type": "ready", "voiceName": voice_name, "personaMode": persona_mode}))
+        while True:
+            voice_switch_requested = False
+            async with _connect_with_no_interruption_fallback() as session:
+                print(f"[GeminiLive Cloud Runner] Live session established (voice={voice_name}, mode={persona_mode}, caller={caller_number or 'none'})")
+                await websocket.send_text(json.dumps({"type": "session_established", "voiceName": voice_name, "personaMode": persona_mode}))
+                await websocket.send_text(json.dumps({"type": "ready", "voiceName": voice_name, "personaMode": persona_mode}))
 
-            async def _push_live_integrations():
-                try:
-                    pc_status = await asyncio.to_thread(fetch_pc_bridge_status_sync)
+                async def _push_live_integrations():
+                    try:
+                        pc_status = await asyncio.to_thread(fetch_pc_bridge_status_sync)
+                        await websocket.send_text(json.dumps({
+                            "type": "integrations_snapshot",
+                            "integrations": build_default_owner_integrations(pc_status),
+                        }))
+                    except Exception:
+                        pass
+
+                if is_owner and not is_in_call:
                     await websocket.send_text(json.dumps({
                         "type": "integrations_snapshot",
-                        "integrations": build_default_owner_integrations(pc_status),
+                        "integrations": build_default_owner_integrations(None),
                     }))
-                except Exception:
+                    asyncio.create_task(_push_live_integrations())
+
+                if voice_switch_notice:
+                    sw_ctx = ""
+                    if recent_dialogue_turns:
+                        sw_ctx = " Recent context: " + " | ".join(recent_dialogue_turns[-6:])
+                    await session.send_client_content(
+                        turns=[types.Content(role="user", parts=[types.Part(text=f"[LIVE VOICE SWITCH COMPLETE]: {voice_switch_notice}{sw_ctx}")])],
+                        turn_complete=True,
+                    )
+                    voice_switch_notice = ""
+                elif persona_mode == "in_call_copilot":
+                    # Co-pilot listens silently while Aman speaks directly to the caller
                     pass
-
-            if is_owner and not is_in_call:
-                await websocket.send_text(json.dumps({
-                    "type": "integrations_snapshot",
-                    "integrations": build_default_owner_integrations(None),
-                }))
-                asyncio.create_task(_push_live_integrations())
-
-            if persona_mode == "in_call_copilot":
-                # Co-pilot listens silently while Aman speaks directly to the caller
-                pass
-            elif is_in_call:
-                rec_name = str(caller_ctx.get("displayName") or "").strip()
-                rec_rel = str(caller_ctx.get("relationship") or "").strip()
-                if initial_prompt:
-                    call_start_prompt = (
-                        f"[SYSTEM DIRECTIVE: LIVE PHONE CALL ACTIVE] Caller on the line: {caller_number or 'unknown'}"
-                        f"{f' (RECOGNIZED AS: {rec_name})' if is_recognized and rec_name else ''}. "
-                        f"Follow these call instructions immediately in polite Hindi/Hinglish: {initial_prompt}"
+                elif is_in_call:
+                    rec_name = str(caller_ctx.get("displayName") or "").strip()
+                    rec_rel = str(caller_ctx.get("relationship") or "").strip()
+                    if initial_prompt:
+                        call_start_prompt = (
+                            f"[SYSTEM DIRECTIVE: LIVE PHONE CALL ACTIVE] Caller on the line: {caller_number or 'unknown'}"
+                            f"{f' (RECOGNIZED AS: {rec_name})' if is_recognized and rec_name else ''}. "
+                            f"Follow these call instructions immediately in polite Hindi/Hinglish: {initial_prompt}"
+                        )
+                    elif is_recognized and rec_name:
+                        call_start_prompt = (
+                            f"[SYSTEM DIRECTIVE: LIVE PHONE CALL ANSWERED — RECOGNIZED CALLER: {rec_name}] "
+                            f"Caller ({caller_number or rec_name}) IS ALREADY RECOGNIZED from memory as '{rec_name}'"
+                            f"{f' ({rec_rel})' if rec_rel else ''}. "
+                            f"Speak immediately in warm, polite natural Hindi (1 short sentence) greeting them BY NAME: "
+                            f"'नमस्ते {rec_name} जी! मैं राहु बोल रहा हूँ, बताइए आज क्या बात है?' "
+                            "NEVER ask 'आप कौन बोल रहे हैं?' or 'कृपया अपना नाम बताएं'!"
+                        )
+                    else:
+                        call_start_prompt = (
+                            f"[SYSTEM DIRECTIVE: LIVE PHONE CALL ANSWERED] Caller ({caller_number or 'अज्ञात कॉलर'}) is listening right now. "
+                            "Speak immediately in crisp, polite natural Hindi (1 short sentence): "
+                            "'नमस्ते! मैं अमन कुमार जी का एआई असिस्टेंट राहु बोल रहा हूँ। बताइए, मैं आपकी क्या मदद कर सकता हूँ?'"
+                        )
+                    await session.send_client_content(
+                        turns=[types.Content(role="user", parts=[types.Part(text=call_start_prompt)])],
+                        turn_complete=True
                     )
-                elif is_recognized and rec_name:
-                    call_start_prompt = (
-                        f"[SYSTEM DIRECTIVE: LIVE PHONE CALL ANSWERED — RECOGNIZED CALLER: {rec_name}] "
-                        f"Caller ({caller_number or rec_name}) IS ALREADY RECOGNIZED from memory as '{rec_name}'"
-                        f"{f' ({rec_rel})' if rec_rel else ''}. "
-                        f"Speak immediately in warm, polite natural Hindi (1 short sentence) greeting them BY NAME: "
-                        f"'नमस्ते {rec_name} जी! मैं राहु बोल रहा हूँ, बताइए आज क्या बात है?' "
-                        "NEVER ask 'आप कौन बोल रहे हैं?' or 'कृपया अपना नाम बताएं'!"
+                elif is_owner:
+                    greeting_prompt = (
+                        "[SYSTEM DIRECTIVE: SPOKEN OWNER BRIEFING] Master Aman Kumar has connected from his mobile device. "
+                        "Speak immediately aloud in Hindi with commanding warmth and crisp audio (1-2 short sentences): "
+                        "'नमस्ते अमन जी! राहु ऑटोनॉमस वॉयस कोर रेंडर और क्लाउडफ्लेयर क्लाउड पर 24/7 सक्रिय है। आज के लिए क्या निर्देश हैं?'"
                     )
-                else:
-                    call_start_prompt = (
-                        f"[SYSTEM DIRECTIVE: LIVE PHONE CALL ANSWERED] Caller ({caller_number or 'अज्ञात कॉलर'}) is listening right now. "
-                        "Speak immediately in crisp, polite natural Hindi (1 short sentence): "
-                        "'नमस्ते! मैं अमन कुमार जी का एआई असिस्टेंट राहु बोल रहा हूँ। बताइए, मैं आपकी क्या मदद कर सकता हूँ?'"
+                    await session.send_client_content(
+                        turns=[types.Content(role="user", parts=[types.Part(text=greeting_prompt)])],
+                        turn_complete=True
                     )
-                await session.send_client_content(
-                    turns=[types.Content(role="user", parts=[types.Part(text=call_start_prompt)])],
-                    turn_complete=True
-                )
-            elif is_owner:
-                greeting_prompt = (
-                    "[SYSTEM DIRECTIVE: SPOKEN OWNER BRIEFING] Master Aman Kumar has connected from his mobile device. "
-                    "Speak immediately aloud in Hindi with commanding warmth and crisp audio (1-2 short sentences): "
-                    "'नमस्ते अमन जी! राहु ऑटोनॉमस वॉयस कोर रेंडर और क्लाउडफ्लेयर क्लाउड पर 24/7 सक्रिय है। आज के लिए क्या निर्देश हैं?'"
-                )
-                await session.send_client_content(
-                    turns=[types.Content(role="user", parts=[types.Part(text=greeting_prompt)])],
-                    turn_complete=True
-                )
 
-            end_call_triggered = False
-            turn_end_call_triggered = False
-            turn_output_buffer = ""
+                end_call_triggered = False
+                turn_end_call_triggered = False
+                turn_output_buffer = ""
 
-            def _is_self_disconnect_phrase(text: str) -> bool:
-                norm = re.sub(r"\s+", " ", str(text or "")).strip()
-                if not norm:
-                    return False
-                return bool(
-                    re.search(
-                        r"(?:मैं|मैंने|हम|हमने|राहु|i(?:'m| am|'ve| have))\s+(?:कॉल|सेशन|लाइव\s*(?:मोड|कॉल|सेशन)|फोन|call|session|line)\s+(?:अभी\s+)?(?:डिस्कनेक्ट|काट|कट|बंद|समाप्त|disconnect|disconnected|end|ended|hang\s*up|hung\s*up)\s+(?:कर\s+रही\s+(?:हूँ|हूं)|कर\s+रहा\s+(?:हूँ|हूं)|कर\s+रहे\s+हैं|कर\s+दिया\s+(?:है)?|कर\s+दी\s+(?:है)?|रही\s+(?:हूँ|हूं)|रहा\s+(?:हूँ|हूं))?",
-                        norm,
-                        re.IGNORECASE,
+                def _is_self_disconnect_phrase(text: str) -> bool:
+                    norm = re.sub(r"\s+", " ", str(text or "")).strip()
+                    if not norm:
+                        return False
+                    return bool(
+                        re.search(
+                            r"(?:मैं|मैंने|हम|हमने|राहु|i(?:'m| am|'ve| have))\s+(?:कॉल|सेशन|लाइव\s*(?:मोड|कॉल|सेशन)|फोन|call|session|line)\s+(?:अभी\s+)?(?:डिस्कनेक्ट|काट|कट|बंद|समाप्त|disconnect|disconnected|end|ended|hang\s*up|hung\s*up)\s+(?:कर\s+रही\s+(?:हूँ|हूं)|कर\s+रहा\s+(?:हूँ|हूं)|कर\s+रहे\s+हैं|कर\s+दिया\s+(?:है)?|कर\s+दी\s+(?:है)?|रही\s+(?:हूँ|हूं)|रहा\s+(?:हूँ|हूं))?",
+                            norm,
+                            re.IGNORECASE,
+                        )
+                        or re.search(
+                            r"(?:disconnecting|ending|hanging up|closing|i(?:'ve| have)\s+(?:ended|disconnected|hung\s*up))\s+(?:the\s+|this\s+)?(?:call|live\s*(?:session|mode)|line)\b",
+                            norm,
+                            re.IGNORECASE,
+                        )
+                        or re.search(
+                            r"(?:कॉल|सेशन|फोन)\s+(?:डिस्कनेक्ट|काट|कट|बंद|समाप्त)\s+(?:कर\s+(?:रही|रहा)\s+(?:हूँ|हूं)|कर\s+दिया(?:\s+है)?|कर\s+दी(?:\s+गई)?(?:\s+है)?|कर\s+रहे\s+हैं|हो\s+गई(?:\s+है)?)",
+                            norm,
+                            re.IGNORECASE,
+                        )
                     )
-                    or re.search(
-                        r"(?:disconnecting|ending|hanging up|closing|i(?:'ve| have)\s+(?:ended|disconnected|hung\s*up))\s+(?:the\s+|this\s+)?(?:call|live\s*(?:session|mode)|line)\b",
-                        norm,
-                        re.IGNORECASE,
-                    )
-                    or re.search(
-                        r"(?:कॉल|सेशन|फोन)\s+(?:डिस्कनेक्ट|काट|कट|बंद|समाप्त)\s+(?:कर\s+(?:रही|रहा)\s+(?:हूँ|हूं)|कर\s+दिया(?:\s+है)?|कर\s+दी(?:\s+गई)?(?:\s+है)?|कर\s+रहे\s+हैं|हो\s+गई(?:\s+है)?)",
-                        norm,
-                        re.IGNORECASE,
-                    )
-                )
 
-            async def _execute_end_call(end_reason: str, requested_target: Optional[str] = None) -> Dict[str, Any]:
-                nonlocal end_call_triggered
-                clean_reason = (end_reason or "Call completed").strip()
-                raw_target = str(requested_target or "").strip().lower()
-                target = raw_target if raw_target in ("all", "cellular", "session") else "all"
-                if target != "cellular" and end_call_triggered:
-                    return {"status": "CALL_ENDING", "target": target, "reason": clean_reason, "already_scheduled": True}
-                if target != "cellular":
-                    end_call_triggered = True
-                print(f"[GeminiLive CallControl] AI requested end_call (target={target}): {clean_reason}")
-                try:
-                    await websocket.send_text(json.dumps({"type": "end_call", "reason": clean_reason, "target": target}))
-                except Exception:
-                    pass
+                async def _execute_end_call(end_reason: str, requested_target: Optional[str] = None) -> Dict[str, Any]:
+                    nonlocal end_call_triggered
+                    clean_reason = (end_reason or "Call completed").strip()
+                    raw_target = str(requested_target or "").strip().lower()
+                    target = raw_target if raw_target in ("all", "cellular", "session") else "all"
+                    if target != "cellular" and end_call_triggered:
+                        return {"status": "CALL_ENDING", "target": target, "reason": clean_reason, "already_scheduled": True}
+                    if target != "cellular":
+                        end_call_triggered = True
+                    print(f"[GeminiLive CallControl] AI requested end_call (target={target}): {clean_reason}")
+                    try:
+                        await websocket.send_text(json.dumps({"type": "end_call", "reason": clean_reason, "target": target}))
+                    except Exception:
+                        pass
 
-                async def _delayed_hangup_and_close(reason_text: str, close_ws: bool) -> None:
-                    if target != "session":
-                        await asyncio.sleep(1.2 if target == "cellular" else 2.2)
-                        try:
-                            res = await bridge_manager.hangup_cellular(reason_text)
-                            print(f"[GeminiLive CallControl] hangup_cellular result: {res}")
-                        except Exception as h_err:
-                            print(f"[GeminiLive CallControl] END_CALL bridge notice: {h_err}")
-                    if close_ws:
-                        await asyncio.sleep(1.0 if target != "session" else 2.8)
-                        try:
-                            await websocket.close(code=1000, reason="Call ended by AI")
-                        except Exception:
-                            pass
+                    async def _delayed_hangup_and_close(reason_text: str, close_ws: bool) -> None:
+                        if target != "session":
+                            await asyncio.sleep(1.2 if target == "cellular" else 2.2)
+                            try:
+                                res = await bridge_manager.hangup_cellular(reason_text)
+                                print(f"[GeminiLive CallControl] hangup_cellular result: {res}")
+                            except Exception as h_err:
+                                print(f"[GeminiLive CallControl] END_CALL bridge notice: {h_err}")
+                        if close_ws:
+                            await asyncio.sleep(1.0 if target != "session" else 2.8)
+                            try:
+                                await websocket.close(code=1000, reason="Call ended by AI")
+                            except Exception:
+                                pass
 
-                asyncio.create_task(_delayed_hangup_and_close(clean_reason, target != "cellular"))
-                return {
-                    "status": "CALL_ENDING",
-                    "target": target,
-                    "reason": clean_reason,
-                    "message": (
-                        "Cellular call hangup scheduled cleanly while keeping live session open."
-                        if target == "cellular"
-                        else "Call hangup scheduled cleanly. Do not speak further unless interrupted."
-                    ),
-                }
+                    asyncio.create_task(_delayed_hangup_and_close(clean_reason, target != "cellular"))
+                    return {
+                        "status": "CALL_ENDING",
+                        "target": target,
+                        "reason": clean_reason,
+                        "message": (
+                            "Cellular call hangup scheduled cleanly while keeping live session open."
+                            if target == "cellular"
+                            else "Call hangup scheduled cleanly. Do not speak further unless interrupted."
+                        ),
+                    }
 
-            async def downstream():
-                nonlocal turn_end_call_triggered, turn_output_buffer, caller_turn_text_buffer
-                nonlocal last_caller_speech_ts, last_ai_turn_ts, ai_currently_speaking, pending_caller_nudge_sent
-                try:
-                    while True:
-                        try:
-                            async for response in session.receive():
-                                # Handle tool calls from Gemini Live
-                                if response.tool_call:
-                                    for call in response.tool_call.function_calls:
-                                        c_name = call.name
-                                        c_args = call.args or {}
-                                        tool_start_ms = time.time() * 1000.0
-                                        tool_meta = describe_live_tool(c_name)
-                                        print(f"[GeminiLive Tool Call] Executing {c_name} args={c_args}")
-                                        await websocket.send_text(json.dumps({
-                                            "type": "tool_call",
-                                            "callId": call.id,
-                                            "name": c_name,
-                                            "integration": tool_meta["integration"],
-                                            "integrationLabel": tool_meta["integrationLabel"],
-                                            "accountHint": tool_meta["accountHint"],
-                                            "runningLabel": tool_meta["runningLabel"],
-                                            "args": c_args,
-                                            "timestampMs": int(tool_start_ms),
-                                        }))
-
-                                        tool_payload: Dict[str, Any] = {}
-                                        if c_name == "schedule_recall":
-                                            interval = int(c_args.get("interval_minutes", 60))
-                                            reason = str(c_args.get("reason", "अमन जी का चेक-इन"))
-                                            explicit_mode = str(c_args.get("delivery_mode") or "").strip().lower()
-                                            target_phone = str(c_args.get("target_phone") or "").strip()
-                                            has_cellular_caller = (
-                                                len(_normalize_last10(caller_number or "")) >= 7
-                                                and persona_mode != "owner_copilot"
-                                            )
-                                            if has_cellular_caller and explicit_mode != "in_app":
-                                                if not target_phone:
-                                                    target_phone = str(caller_number).strip()
-                                                delivery_mode = "cellular_sim"
-                                            else:
-                                                delivery_mode = explicit_mode or ("cellular_sim" if target_phone else "in_app")
-                                            is_rec = bool(c_args.get("is_recurring", False))
-                                            cb_contact_name = str((resolved_caller_ctx or {}).get("displayName") or caller_number or "Caller").strip()
-                                            cb_entry = bridge_manager.add_scheduled_callback(
-                                                delay_minutes=interval,
-                                                topic=reason,
-                                                mode=delivery_mode,
-                                                target_phone=target_phone,
-                                                contact_name=cb_contact_name,
-                                            )
-                                            trigger_at = int(cb_entry["triggerAtMs"])
-                                            item = {
-                                                "intervalMinutes": interval,
-                                                "reason": reason,
-                                                "isRecurring": is_rec,
-                                                "triggerAt": trigger_at,
-                                                "deliveryMode": cb_entry["mode"],
-                                                "targetPhone": target_phone,
-                                                "status": "ACTIVE"
-                                            }
-                                            ACTIVE_CALL_SCHEDULES[websocket] = item
-                                            await websocket.send_text(json.dumps({"type": "schedule_alarm", **item}))
-                                            tool_payload = {
-                                                "status": "SCHEDULED",
-                                                "callback_id": cb_entry["id"],
-                                                "interval_minutes": interval,
-                                                "delivery_mode": cb_entry["mode"],
-                                                "target_phone": target_phone,
-                                                "reason": reason,
-                                                "message": f"Scheduled {cb_entry['mode']} callback in {interval} minute(s): {reason}"
-                                            }
-                                        elif c_name == "get_active_schedules":
-                                            sched_list = [c for c in bridge_manager.scheduled_callbacks if c.get("status") == "SCHEDULED"]
-                                            tool_payload = {
-                                                "active_schedules": sched_list,
-                                                "count": len(sched_list),
-                                                "has_active_schedule": len(sched_list) > 0,
-                                                "message": f"{len(sched_list)} active callback schedule(s)."
-                                            }
-                                        elif c_name == "cancel_recall":
-                                            ACTIVE_CALL_SCHEDULES.pop(websocket, None)
-                                            cancelled_cnt = bridge_manager.cancel_scheduled_callbacks()
-                                            await websocket.send_text(json.dumps({"type": "cancel_alarm"}))
-                                            tool_payload = {"status": "CANCELLED", "cancelledCount": cancelled_cnt, "message": "All active scheduled callbacks cancelled."}
-                                        elif c_name == "get_rooted_call_summaries" and is_owner:
-                                            lim = int(c_args.get("limit", 10))
-                                            calls = bridge_manager.recent_call_logs[:max(1, min(30, lim))]
-                                            tool_payload = {
-                                                "success": True,
-                                                "count": len(calls),
-                                                "calls": calls,
-                                                "message": f"{len(calls)} रूटेड SIM कॉल रिकॉर्ड मिले।" if calls else "अभी तक कोई नई कॉल रिकॉर्ड नहीं है।"
-                                            }
-                                        elif c_name == "analyze_owner_location_patterns" and is_owner:
-                                            days_arg = int(c_args.get("days", 14))
-                                            auto_apply_arg = bool(c_args.get("auto_apply", False))
-                                            pc_pat = await asyncio.to_thread(
-                                                execute_pc_bridge_tool,
-                                                "analyzeOwnerLocationPatterns",
-                                                {"days": days_arg, "autoApply": auto_apply_arg},
-                                                4.0,
-                                            )
-                                            cloud_pat = bridge_manager.analyze_location_patterns(days=days_arg, auto_apply=auto_apply_arg)
-                                            if isinstance(pc_pat, dict) and pc_pat.get("totalSamples", 0) >= cloud_pat.get("totalSamples", 0):
-                                                tool_payload = pc_pat
-                                            else:
-                                                tool_payload = {"success": True, **cloud_pat}
-                                        elif c_name == "sutradev_get_status" and is_owner:
-                                            bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "getSutraDevStatus", {}, 8.0)
-                                            tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC अभी ऑफ़लाइन है इसलिए SutraDev हेडलेस इंजन उपलब्ध नहीं है।"}
-                                        elif c_name == "sutradev_execute_tool" and is_owner:
-                                            sd_tool = str(c_args.get("tool_name") or "").strip()
-                                            sd_args: Dict[str, Any] = {}
-                                            if c_args.get("path"):
-                                                sd_args["path"] = str(c_args["path"])
-                                            if c_args.get("patch_content"):
-                                                sd_args["patch"] = str(c_args["patch_content"])
-                                            if c_args.get("binary"):
-                                                sd_args["binary"] = str(c_args["binary"])
-                                            if isinstance(c_args.get("cmd_args"), list):
-                                                sd_args["args"] = [str(x) for x in c_args["cmd_args"]]
-                                            bridge_res = await asyncio.to_thread(
-                                                execute_pc_bridge_tool,
-                                                "executeSutraDevTool",
-                                                {"toolName": sd_tool, "arguments": sd_args},
-                                                20.0,
-                                            )
-                                            tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC ऑफ़लाइन होने से SutraDev टूल नहीं चल सका।"}
-                                        elif c_name == "sutradev_verify_build" and is_owner:
-                                            bridge_res = await asyncio.to_thread(
-                                                execute_pc_bridge_tool,
-                                                "verifySutraDevProject",
-                                                {
-                                                    "binary": str(c_args.get("binary") or "npx"),
-                                                    "args": [str(x) for x in (c_args.get("cmd_args") or ["tsc", "--noEmit"])],
-                                                },
-                                                30.0,
-                                            )
-                                            tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC ऑफ़लाइन होने से SutraDev वेरिफायर नहीं चल सका।"}
-                                        elif c_name == "sutradev_rollback_checkpoint" and is_owner:
-                                            cp_id = str(c_args.get("checkpoint_id") or "").strip()
-                                            bridge_res = await asyncio.to_thread(
-                                                execute_pc_bridge_tool,
-                                                "rollbackSutraDevCheckpoint",
-                                                {"checkpointId": cp_id},
-                                                10.0,
-                                            )
-                                            tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC ऑफ़लाइन होने से चेकपॉइंट रीस्टोर नहीं हो सका।"}
-                                        elif c_name == "call_owner_phone" and is_owner:
-                                            t_phone = str(c_args.get("target_phone", "")).strip()
-                                            reason = str(c_args.get("reason", "जरूरी अपडेट")).strip()
-                                            if not t_phone:
-                                                tool_payload = {"success": False, "error": "target_phone आवश्यक है।"}
-                                            else:
-                                                dial_res = await bridge_manager.send_command(
-                                                    "DIAL_CALL",
-                                                    {"phoneNumber": t_phone, "goal": f"अमन जी को यह अपडेट बताएं: {reason}", "contactName": "Aman Kumar"},
-                                                )
-                                                tool_payload = {
-                                                    "success": True,
-                                                    "target_phone": t_phone,
-                                                    "reason": reason,
-                                                    "result": dial_res,
-                                                    "message": f"रूटेड SIM से {t_phone} पर कॉल डायल की जा रही है।"
-                                                }
-                                        elif c_name == "transfer_to_master":
-                                            nonlocal ai_muted_handover
-                                            ai_muted_handover = True
-                                            reason = str(c_args.get("reason", "मैं बात करूँगा (हैंडओवर)"))
-                                            print(f"[GeminiLive Handover] Initiating transfer to Master Aman. Reason: {reason}")
-                                            await websocket.send_text(json.dumps({"type": "handover_to_master", "reason": reason}))
-                                            tool_payload = {
-                                                "status": "HANDOVER_ACTIVE",
-                                                "message": "Handover complete. Stay completely silent while Master Aman speaks until resume_ai is called."
-                                            }
-                                        elif c_name == "resume_ai":
-                                            ai_muted_handover = False
-                                            ctx = str(c_args.get("context", "सामान्य बातचीत"))
-                                            print(f"[GeminiLive Handover] Resuming AI control. Context: {ctx}")
-                                            await websocket.send_text(json.dumps({"type": "resume_ai", "context": ctx}))
-                                            tool_payload = {
-                                                "status": "AI_RESUMED",
-                                                "message": "AI voice successfully resumed. You are back in control of the conversation with caller."
-                                            }
-                                        elif c_name == "merge_conference_call":
-                                            p_num = str(c_args.get("phone_number", "9311190888"))
-                                            c_name_val = str(c_args.get("contact_name", "ISP वेंडर (अनमोल जी)"))
-                                            goal = str(c_args.get("goal", "वाई-फाई पासवर्ड और ब्रॉडबैंड क्रेडेंशियल मांगना"))
-                                            print(f"[GeminiLive Conference] Merging call with {c_name_val} ({p_num}). Goal: {goal}")
+                async def downstream():
+                    nonlocal turn_end_call_triggered, turn_output_buffer, caller_turn_text_buffer
+                    nonlocal last_caller_speech_ts, last_ai_turn_ts, ai_currently_speaking, pending_caller_nudge_sent
+                    nonlocal voice_switch_requested, voice_switch_notice
+                    try:
+                        while True:
+                            try:
+                                async for response in session.receive():
+                                    # Handle tool calls from Gemini Live
+                                    if response.tool_call:
+                                        for call in response.tool_call.function_calls:
+                                            c_name = call.name
+                                            c_args = call.args or {}
+                                            tool_start_ms = time.time() * 1000.0
+                                            tool_meta = describe_live_tool(c_name)
+                                            print(f"[GeminiLive Tool Call] Executing {c_name} args={c_args}")
                                             await websocket.send_text(json.dumps({
-                                                "type": "merge_conference_call",
-                                                "phoneNumber": p_num,
-                                                "contactName": c_name_val,
-                                                "goal": goal
+                                                "type": "tool_call",
+                                                "callId": call.id,
+                                                "name": c_name,
+                                                "integration": tool_meta["integration"],
+                                                "integrationLabel": tool_meta["integrationLabel"],
+                                                "accountHint": tool_meta["accountHint"],
+                                                "runningLabel": tool_meta["runningLabel"],
+                                                "args": c_args,
+                                                "timestampMs": int(tool_start_ms),
                                             }))
-                                            tool_payload = {
-                                                "status": "MERGING",
-                                                "message": f"Dialing {c_name_val} ({p_num}) and merging into 3-way conference. Master Aman remains on the line listening. Tell Master Aman: 'जी अमन जी, मैं अभी अनमोल जी को लाइन पर जोड़ रहा हूँ, कृपया बने रहें।'"
-                                            }
-                                        elif c_name == "web_search":
-                                            q = str(c_args.get("query", ""))
-                                            print(f"[GeminiLive Search] Performing live web search for: '{q}'")
-                                            search_results = await asyncio.to_thread(perform_instant_web_search, q)
-                                            tool_payload = {"query": q, "results": search_results}
-                                        elif c_name == "send_sms":
-                                            p_num = str(c_args.get("phone_number", "")).strip()
-                                            sms_msg = str(c_args.get("message", "")).strip()
-                                            print(f"[GeminiLive SMS] Dispatching cellular SMS to '{p_num or 'current_caller'}': {sms_msg}")
-                                            await websocket.send_text(json.dumps({"type": "send_sms", "phoneNumber": p_num, "message": sms_msg}))
-                                            tool_payload = {
-                                                "status": "SMS_DISPATCHED",
-                                                "phone_number": p_num or "current_caller",
-                                                "message": sms_msg
-                                            }
-                                        elif c_name == "lookup_caller_context":
-                                            target_c = str(c_args.get("caller_number", "") or caller_number).strip()
-                                            tool_payload = await asyncio.to_thread(resolve_in_call_caller_context, target_c, persona_mode)
-                                        elif c_name == "remember_caller_memory":
-                                            mem_phone = str(c_args.get("caller_number") or caller_number or "").strip()
-                                            mem_name = str(c_args.get("caller_name") or "").strip()
-                                            mem_rel = str(c_args.get("relationship_to_aman") or "").strip()
-                                            mem_tier = str(c_args.get("trust_tier") or "").strip()
-                                            mem_sum = str(c_args.get("summary") or "").strip()
-                                            mem_fk = str(c_args.get("fact_key") or "").strip()
-                                            mem_fv = str(c_args.get("fact_value") or "").strip()
-                                            mem_fup = str(c_args.get("pending_followup") or "").strip()
-                                            saved_local = await asyncio.to_thread(
-                                                _save_learned_memory_entry,
-                                                caller_number=mem_phone,
-                                                caller_name=mem_name,
-                                                relationship=mem_rel,
-                                                category=mem_tier or "known_contact",
-                                                summary=mem_sum,
-                                                fact_key=mem_fk,
-                                                fact_value=mem_fv,
-                                                pending_followup=mem_fup,
-                                            )
-                                            pc_mem_args = {
-                                                "callerNumber": mem_phone or None,
-                                                "callerName": mem_name or None,
-                                                "relationshipToAman": mem_rel or None,
-                                                "trustTier": mem_tier or None,
-                                                "summary": mem_sum or None,
-                                                "factKey": mem_fk or None,
-                                                "factValue": mem_fv or None,
-                                                "pendingFollowUp": mem_fup or None,
-                                            }
-                                            # Sync to Home PC in background so voice response is instantaneous (< 5ms)
-                                            asyncio.create_task(asyncio.to_thread(
-                                                execute_pc_bridge_tool,
-                                                "rememberCallerMemory",
-                                                {k: v for k, v in pc_mem_args.items() if v is not None},
-                                                4.0,
-                                            ))
-                                            if mem_name and len(caller_pcm_buffer) >= 12000:
-                                                pcm_b64 = base64.b64encode(bytes(caller_pcm_buffer)).decode("ascii")
-                                                asyncio.create_task(asyncio.to_thread(
-                                                    execute_pc_bridge_tool,
-                                                    "enrollCallerVoiceprint",
-                                                    {
-                                                        "speakerName": mem_name,
-                                                        "relationshipToOwner": mem_rel or None,
-                                                        "trustTier": mem_tier or None,
-                                                        "callerNumber": mem_phone or None,
-                                                        "pcm16kBase64": pcm_b64,
-                                                    },
-                                                    4.0,
-                                                ))
-                                            tool_payload = {
-                                                "success": True,
-                                                "savedLocally": bool(saved_local),
-                                                "asyncPcSyncQueued": True,
-                                                "callerName": mem_name,
-                                                "callerNumber": mem_phone,
-                                                "message": f"Saved memory for {mem_name or mem_phone} instantly.",
-                                            }
-                                        elif c_name == "enroll_caller_voiceprint":
-                                            vp_name = str(c_args.get("speaker_name") or "").strip()
-                                            vp_rel = str(c_args.get("relationship_to_owner") or "").strip()
-                                            vp_tier = str(c_args.get("trust_tier") or "").strip()
-                                            await asyncio.to_thread(
-                                                _save_learned_memory_entry,
-                                                caller_number=caller_number,
-                                                caller_name=vp_name,
-                                                relationship=vp_rel,
-                                                category=vp_tier or "known_contact",
-                                            )
-                                            if len(caller_pcm_buffer) >= 12000:
-                                                pcm_b64 = base64.b64encode(bytes(caller_pcm_buffer)).decode("ascii")
-                                                asyncio.create_task(asyncio.to_thread(
-                                                    execute_pc_bridge_tool,
-                                                    "enrollCallerVoiceprint",
-                                                    {
-                                                        "speakerName": vp_name,
-                                                        "relationshipToOwner": vp_rel or None,
-                                                        "trustTier": vp_tier or None,
-                                                        "callerNumber": caller_number or None,
-                                                        "pcm16kBase64": pcm_b64,
-                                                    },
-                                                    4.0,
-                                                ))
-                                            tool_payload = {
-                                                "success": True,
-                                                "savedLocally": True,
-                                                "asyncVoiceprintQueued": len(caller_pcm_buffer) >= 12000,
-                                                "message": f"Saved {vp_name} in caller memory instantly.",
-                                            }
-                                        elif c_name == "identify_caller_by_voiceprint":
-                                            if len(caller_pcm_buffer) >= 8000:
-                                                pcm_b64 = base64.b64encode(bytes(caller_pcm_buffer)).decode("ascii")
-                                                pc_vp = await asyncio.to_thread(
-                                                    execute_pc_bridge_tool,
-                                                    "identifyCallerByVoiceprint",
-                                                    {"callerNumber": caller_number or None, "pcm16kBase64": pcm_b64},
-                                                    4.0,
+
+                                            tool_payload: Dict[str, Any] = {}
+                                            if c_name == "schedule_recall":
+                                                interval = int(c_args.get("interval_minutes", 60))
+                                                reason = str(c_args.get("reason", "अमन जी का चेक-इन"))
+                                                explicit_mode = str(c_args.get("delivery_mode") or "").strip().lower()
+                                                target_phone = str(c_args.get("target_phone") or "").strip()
+                                                has_cellular_caller = (
+                                                    len(_normalize_last10(caller_number or "")) >= 7
+                                                    and persona_mode != "owner_copilot"
                                                 )
-                                                tool_payload = pc_vp or {"success": False, "matched": False, "pc_offline": True}
-                                            else:
-                                                tool_payload = {"success": True, "evaluated": False, "matched": False, "reason": "Speech sample still short; keep listening 2s."}
-                                        elif c_name in ("get_live_location", "get_phone_live_location"):
-                                            win_mins = int(c_args.get("minutes") or 15)
-                                            loc_res: Optional[Dict[str, Any]] = None
-                                            # 1. Fast direct query to connected rooted phone (no blocking on offline PC)
-                                            try:
-                                                cmd_loc = await bridge_manager.send_command("GET_LOCATION", {}, None, timeout_sec=1.5)
-                                                if isinstance(cmd_loc, dict):
-                                                    lat_v = cmd_loc.get("latitude") or (cmd_loc.get("location") or {}).get("latitude")
-                                                    lng_v = cmd_loc.get("longitude") or (cmd_loc.get("location") or {}).get("longitude")
-                                                    spd_v = cmd_loc.get("speedMps")
-                                                    if isinstance(lat_v, (int, float)) and isinstance(lng_v, (int, float)):
-                                                        bridge_manager.update_owner_presence(
-                                                            latitude=float(lat_v),
-                                                            longitude=float(lng_v),
-                                                            speed_mps=float(spd_v) if isinstance(spd_v, (int, float)) else None,
-                                                            source="cloud_get_location",
-                                                        )
-                                                        geo = await asyncio.to_thread(_reverse_geocode_coords, float(lat_v), float(lng_v))
-                                                        loc_res = {
-                                                            "success": True,
-                                                            "available": True,
-                                                            "latitude": float(lat_v),
-                                                            "longitude": float(lng_v),
-                                                            "speedKmh": round(float(spd_v) * 3.6, 1) if isinstance(spd_v, (int, float)) and spd_v >= 0 else 0.0,
-                                                            "googleMapsUrl": f"https://maps.google.com/?q={lat_v},{lng_v}",
-                                                            "ageSeconds": 1,
-                                                            **geo,
-                                                        }
-                                            except Exception:
-                                                pass
-                                            # 2. Fallback to Cloud Bridge latest location_history + owner_presence
-                                            if not loc_res and bridge_manager.location_history:
-                                                last_pt = bridge_manager.location_history[-1]
-                                                lat_v = float(last_pt["latitude"])
-                                                lng_v = float(last_pt["longitude"])
-                                                age_s = max(0, int((time.time() * 1000 - int(last_pt.get("timestamp") or 0)) / 1000))
-                                                geo = await asyncio.to_thread(_reverse_geocode_coords, lat_v, lng_v)
-                                                loc_res = {
-                                                    "success": True,
-                                                    "available": True,
-                                                    "latitude": lat_v,
-                                                    "longitude": lng_v,
-                                                    "googleMapsUrl": f"https://maps.google.com/?q={lat_v},{lng_v}",
-                                                    "ageSeconds": age_s,
-                                                    **geo,
+                                                if has_cellular_caller and explicit_mode != "in_app":
+                                                    if not target_phone:
+                                                        target_phone = str(caller_number).strip()
+                                                    delivery_mode = "cellular_sim"
+                                                else:
+                                                    delivery_mode = explicit_mode or ("cellular_sim" if target_phone else "in_app")
+                                                is_rec = bool(c_args.get("is_recurring", False))
+                                                cb_contact_name = str((resolved_caller_ctx or {}).get("displayName") or caller_number or "Caller").strip()
+                                                cb_entry = bridge_manager.add_scheduled_callback(
+                                                    delay_minutes=interval,
+                                                    topic=reason,
+                                                    mode=delivery_mode,
+                                                    target_phone=target_phone,
+                                                    contact_name=cb_contact_name,
+                                                )
+                                                trigger_at = int(cb_entry["triggerAtMs"])
+                                                item = {
+                                                    "intervalMinutes": interval,
+                                                    "reason": reason,
+                                                    "isRecurring": is_rec,
+                                                    "triggerAt": trigger_at,
+                                                    "deliveryMode": cb_entry["mode"],
+                                                    "targetPhone": target_phone,
+                                                    "status": "ACTIVE"
                                                 }
-                                            # 3. Last fallback: PC bridge if online (short 1.2s timeout)
-                                            if not loc_res:
-                                                pc_loc = await asyncio.to_thread(execute_pc_bridge_tool, "get_phone_live_location", {}, 1.2)
-                                                if isinstance(pc_loc, dict) and pc_loc.get("available") and pc_loc.get("latitude") is not None:
-                                                    loc_res = pc_loc
-                                            movement = bridge_manager.get_recent_movement_summary(minutes=win_mins)
-                                            if movement.get("hasHistory") and movement.get("displacementMeters", 0) >= 150 and isinstance(movement.get("startPoint"), dict):
-                                                sp = movement["startPoint"]
-                                                start_geo = await asyncio.to_thread(_reverse_geocode_coords, float(sp["latitude"]), float(sp["longitude"]))
-                                                if start_geo:
-                                                    movement["startArea"] = start_geo.get("locality") or start_geo.get("city") or start_geo.get("address")
-                                            if loc_res:
-                                                loc_res["presence"] = bridge_manager.owner_presence
-                                                loc_res["movementSummary"] = movement
-                                                loc_res["authorized"] = True
-                                                tool_payload = loc_res
-                                            else:
-                                                pres = bridge_manager.get_tiered_presence("OWNER")
+                                                ACTIVE_CALL_SCHEDULES[websocket] = item
+                                                await websocket.send_text(json.dumps({"type": "schedule_alarm", **item}))
+                                                tool_payload = {
+                                                    "status": "SCHEDULED",
+                                                    "callback_id": cb_entry["id"],
+                                                    "interval_minutes": interval,
+                                                    "delivery_mode": cb_entry["mode"],
+                                                    "target_phone": target_phone,
+                                                    "reason": reason,
+                                                    "message": f"Scheduled {cb_entry['mode']} callback in {interval} minute(s): {reason}"
+                                                }
+                                            elif c_name == "get_active_schedules":
+                                                sched_list = [c for c in bridge_manager.scheduled_callbacks if c.get("status") == "SCHEDULED"]
+                                                tool_payload = {
+                                                    "active_schedules": sched_list,
+                                                    "count": len(sched_list),
+                                                    "has_active_schedule": len(sched_list) > 0,
+                                                    "message": f"{len(sched_list)} active callback schedule(s)."
+                                                }
+                                            elif c_name == "cancel_recall":
+                                                ACTIVE_CALL_SCHEDULES.pop(websocket, None)
+                                                cancelled_cnt = bridge_manager.cancel_scheduled_callbacks()
+                                                await websocket.send_text(json.dumps({"type": "cancel_alarm"}))
+                                                tool_payload = {"status": "CANCELLED", "cancelledCount": cancelled_cnt, "message": "All active scheduled callbacks cancelled."}
+                                            elif c_name == "get_rooted_call_summaries" and is_owner:
+                                                lim = int(c_args.get("limit", 10))
+                                                calls = bridge_manager.recent_call_logs[:max(1, min(30, lim))]
                                                 tool_payload = {
                                                     "success": True,
-                                                    "available": False,
-                                                    "authorized": True,
-                                                    "presence": pres,
-                                                    "movementSummary": movement,
-                                                    "message": f"अभी फोन का ताज़ा GPS सिग्नल उपलब्ध नहीं हुआ है, लेकिन वर्तमान स्थिति: {pres.get('labelHi') or 'उपलब्ध'}।",
+                                                    "count": len(calls),
+                                                    "calls": calls,
+                                                    "message": f"{len(calls)} रूटेड SIM कॉल रिकॉर्ड मिले।" if calls else "अभी तक कोई नई कॉल रिकॉर्ड नहीं है।"
                                                 }
-                                        elif c_name == "search_google_contacts":
-                                            q_c = str(c_args.get("query") or "").strip()
-                                            tool_payload = await asyncio.to_thread(_search_cloud_and_pc_contacts, q_c)
-                                        elif c_name in ("end_call", "endCall", "disconnect_call"):
-                                            turn_end_call_triggered = True
-                                            end_reason = str(c_args.get("reason", "Call completed")).strip()
-                                            end_target = c_args.get("target")
-                                            tool_payload = await _execute_end_call(end_reason, str(end_target) if end_target else None)
-                                        elif c_name == "get_gmail_messages" and (is_owner or is_in_call):
-                                            q = str(c_args.get("query", "in:inbox")).strip() or "in:inbox"
-                                            max_res = int(c_args.get("max_results", 8))
-                                            tool_payload = await asyncio.to_thread(fetch_gmail_direct_messages, q, max_res)
-                                        elif c_name == "read_gmail_message" and (is_owner or is_in_call):
-                                            mid = str(c_args.get("message_id", "")).strip()
-                                            tool_payload = await asyncio.to_thread(read_gmail_direct_message, mid)
-                                        elif c_name == "send_gmail_message" and is_owner and not is_in_call:
-                                            tool_payload = await asyncio.to_thread(
-                                                send_gmail_direct_message,
-                                                str(c_args.get("to", "")),
-                                                str(c_args.get("subject", "")),
-                                                str(c_args.get("body_text", "")),
-                                            )
-                                        elif c_name == "manage_gmail_ignore_rules" and is_owner:
-                                            tool_payload = await asyncio.to_thread(
-                                                manage_gmail_ignore_rules_cloud,
-                                                str(c_args.get("action", "list")),
-                                                str(c_args.get("sender", "")),
-                                                str(c_args.get("domain", "")),
-                                                str(c_args.get("keyword", "")),
-                                                str(c_args.get("reason", "")),
-                                            )
-                                        elif c_name == "unsubscribe_gmail_sender" and is_owner:
-                                            tool_payload = await asyncio.to_thread(
-                                                unsubscribe_gmail_direct_sender,
-                                                str(c_args.get("message_id", "")),
-                                                str(c_args.get("sender", "")),
-                                                bool(c_args.get("also_ignore", True)),
-                                            )
-                                        elif c_name == "get_whatsapp_messages" and is_owner:
-                                            lim = int(c_args.get("limit", 10))
-                                            tool_payload = await asyncio.to_thread(fetch_whatsapp_direct_messages, lim)
-                                        elif c_name == "send_whatsapp_reply" and is_owner:
-                                            tool_payload = await asyncio.to_thread(
-                                                send_whatsapp_direct_reply,
-                                                str(c_args.get("recipient_phone", "")),
-                                                str(c_args.get("message", "")),
-                                            )
-                                        elif c_name == "get_facebook_updates" and is_owner:
-                                            lim = int(c_args.get("limit", 5))
-                                            tool_payload = await asyncio.to_thread(fetch_facebook_direct_updates, lim)
-                                        elif c_name == "reply_facebook_comment" and is_owner:
-                                            cid = str(c_args.get("comment_id", "")).strip()
-                                            msg_txt = str(c_args.get("message", "")).strip()
-                                            page_token = (os.environ.get("META_PAGE_ACCESS_TOKEN") or "").strip()
-                                            tool_payload = {"success": False, "error": "Missing comment_id, message, or token"}
-                                            if cid and msg_txt and page_token:
-                                                try:
-                                                    r = await asyncio.to_thread(
-                                                        requests.post,
-                                                        f"https://graph.facebook.com/v21.0/{cid}/comments",
-                                                        data={"message": msg_txt, "access_token": page_token},
-                                                        timeout=8,
-                                                    )
-                                                    tool_payload = {"success": r.ok, "statusCode": r.status_code, "data": r.json() if r.content else {}}
-                                                except Exception as fb_err:
-                                                    tool_payload = {"success": False, "error": str(fb_err)}
-                                            else:
-                                                bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "replyToFacebookComment", {"commentId": cid, "message": msg_txt})
-                                                if bridge_res:
-                                                    tool_payload = bridge_res
-                                        elif c_name == "get_instagram_updates" and is_owner:
-                                            lim = int(c_args.get("limit", 5))
-                                            tool_payload = await asyncio.to_thread(fetch_instagram_direct_updates, lim)
-                                        elif c_name == "reply_instagram_comment" and is_owner:
-                                            cid = str(c_args.get("comment_id", "")).strip()
-                                            msg_txt = str(c_args.get("message", "")).strip()
-                                            tool_payload = await asyncio.to_thread(reply_instagram_direct_comment, cid, msg_txt)
-                                        elif c_name == "get_youtube_updates" and is_owner:
-                                            lim = int(c_args.get("limit", 5))
-                                            tool_payload = await asyncio.to_thread(fetch_youtube_direct_updates, lim)
-                                        elif c_name == "reply_youtube_comment" and is_owner:
-                                            cid = str(c_args.get("comment_id", "")).strip()
-                                            msg_txt = str(c_args.get("message", "")).strip()
-                                            tool_payload = await asyncio.to_thread(reply_youtube_direct_comment, cid, msg_txt)
-                                        elif c_name == "set_youtube_video_privacy" and is_owner:
-                                            vid = str(c_args.get("video_id", "")).strip()
-                                            priv = str(c_args.get("privacy_status", "public")).strip()
-                                            tool_payload = await asyncio.to_thread(update_youtube_direct_privacy, vid, priv)
-                                        elif c_name == "sync_google_contacts" and is_owner:
-                                            bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "syncGoogleContacts", {})
-                                            tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC ऑफ़लाइन होने से Google Contacts सिंक नहीं हो सका।"}
-                                        elif c_name == "search_drive_knowledge" and is_owner:
-                                            q_str = str(c_args.get("query", "")).strip()
-                                            lim = int(c_args.get("limit", 8))
-                                            bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "searchDriveKnowledge", {"query": q_str, "limit": lim})
-                                            tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC ऑफ़लाइन होने से Google Drive इंडेक्स उपलब्ध नहीं हो सका।"}
-
-                                        await session.send_tool_response(function_responses=[types.FunctionResponse(id=call.id, name=call.name, response=tool_payload)])
-                                        structured = extract_structured_tool_payload(c_name, tool_payload)
-                                        await websocket.send_text(json.dumps({
-                                            "type": "tool_response",
-                                            "callId": call.id,
-                                            "name": c_name,
-                                            "integration": tool_meta["integration"],
-                                            "integrationLabel": tool_meta["integrationLabel"],
-                                            "accountHint": tool_meta["accountHint"],
-                                            "success": structured["success"],
-                                            "pcOffline": structured["pcOffline"],
-                                            "summary": structured["summary"],
-                                            "items": structured["items"],
-                                            "result": tool_payload,
-                                            "latencyMs": int(time.time() * 1000.0 - tool_start_ms),
-                                            "timestampMs": int(time.time() * 1000),
-                                        }))
-
-                                if response.server_content:
-                                    sc = response.server_content
-                                    if sc.interrupted and not ai_muted_handover:
-                                        print("[GeminiLive Cloud Runner] Caller barge-in detected -> flushing client audio")
-                                        ai_currently_speaking = False
-                                        turn_output_buffer = ""
-                                        await websocket.send_text(json.dumps({"type": "interrupted"}))
-                                    if sc.model_turn:
-                                        ai_currently_speaking = True
-                                        last_ai_turn_ts = time.time()
-                                        pending_caller_nudge_sent = False
-                                        for part in sc.model_turn.parts:
-                                            if part.inline_data and part.inline_data.data and not ai_muted_handover:
-                                                raw_d = part.inline_data.data
-                                                if isinstance(raw_d, bytes):
-                                                    pcm_out = raw_d
-                                                    b64_audio = base64.b64encode(raw_d).decode("utf-8")
+                                            elif c_name == "analyze_owner_location_patterns" and is_owner:
+                                                days_arg = int(c_args.get("days", 14))
+                                                auto_apply_arg = bool(c_args.get("auto_apply", False))
+                                                pc_pat = await asyncio.to_thread(
+                                                    execute_pc_bridge_tool,
+                                                    "analyzeOwnerLocationPatterns",
+                                                    {"days": days_arg, "autoApply": auto_apply_arg},
+                                                    4.0,
+                                                )
+                                                cloud_pat = bridge_manager.analyze_location_patterns(days=days_arg, auto_apply=auto_apply_arg)
+                                                if isinstance(pc_pat, dict) and pc_pat.get("totalSamples", 0) >= cloud_pat.get("totalSamples", 0):
+                                                    tool_payload = pc_pat
                                                 else:
-                                                    b64_audio = str(raw_d)
-                                                    try:
-                                                        pcm_out = base64.b64decode(b64_audio)
-                                                    except Exception:
-                                                        pcm_out = b""
-                                                if pcm_out and session_recorder is not None:
-                                                    session_recorder.append_ai_pcm(pcm_out, 24000)
-                                                await websocket.send_text(json.dumps({"type": "audio", "audio": b64_audio}))
-                                            if part.text and not ai_muted_handover:
-                                                await websocket.send_text(json.dumps({"type": "output_transcript", "text": part.text, "isDelta": False}))
-                                    
-                                    # Forward real-time streaming transcripts
-                                    if sc.output_transcription and sc.output_transcription.text:
-                                        out_chunk = sc.output_transcription.text
-                                        if turn_output_buffer and not out_chunk.startswith(turn_output_buffer):
-                                            sep = "" if (turn_output_buffer.endswith(" ") or out_chunk.startswith(" ")) else " "
-                                            turn_output_buffer = f"{turn_output_buffer}{sep}{out_chunk}"
-                                        else:
-                                            turn_output_buffer = out_chunk
-                                        if not turn_end_call_triggered and _is_self_disconnect_phrase(turn_output_buffer):
-                                            turn_end_call_triggered = True
-                                            await _execute_end_call("AI announced call disconnect (transcription safety-net)", "all")
-                                        if session_recorder is not None:
-                                            session_recorder.append_transcript("AI", out_chunk)
-                                        await websocket.send_text(json.dumps({
-                                            "type": "output_transcript",
-                                            "text": out_chunk,
-                                            "isDelta": True
-                                        }))
-                                    if sc.input_transcription and sc.input_transcription.text:
-                                        in_chunk = sc.input_transcription.text
-                                        if session_recorder is not None:
-                                            session_recorder.append_transcript("Caller", in_chunk)
-                                        if in_chunk.strip():
-                                            last_caller_speech_ts = time.time()
-                                            pending_caller_nudge_sent = False
-                                            caller_turn_text_buffer = f"{caller_turn_text_buffer} {in_chunk.strip()}".strip()
-                                        await websocket.send_text(json.dumps({
-                                            "type": "input_transcript",
-                                            "text": in_chunk,
-                                            "isDelta": True
-                                        }))
-
-                                    if sc.turn_complete:
-                                        ai_currently_speaking = False
-                                        last_ai_turn_ts = time.time()
-                                        if is_in_call and caller_turn_text_buffer.strip():
-                                            turn_snapshot = caller_turn_text_buffer.strip()
-                                            detected_inline_name = _extract_name_from_transcript_turns([{"speaker": "Caller", "text": turn_snapshot}])
-                                            if detected_inline_name:
+                                                    tool_payload = {"success": True, **cloud_pat}
+                                            elif c_name == "sutradev_get_status" and is_owner:
+                                                bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "getSutraDevStatus", {}, 8.0)
+                                                tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC अभी ऑफ़लाइन है इसलिए SutraDev हेडलेस इंजन उपलब्ध नहीं है।"}
+                                            elif c_name == "sutradev_execute_tool" and is_owner:
+                                                sd_tool = str(c_args.get("tool_name") or "").strip()
+                                                sd_args: Dict[str, Any] = {}
+                                                if c_args.get("path"):
+                                                    sd_args["path"] = str(c_args["path"])
+                                                if c_args.get("patch_content"):
+                                                    sd_args["patch"] = str(c_args["patch_content"])
+                                                if c_args.get("binary"):
+                                                    sd_args["binary"] = str(c_args["binary"])
+                                                if isinstance(c_args.get("cmd_args"), list):
+                                                    sd_args["args"] = [str(x) for x in c_args["cmd_args"]]
+                                                bridge_res = await asyncio.to_thread(
+                                                    execute_pc_bridge_tool,
+                                                    "executeSutraDevTool",
+                                                    {"toolName": sd_tool, "arguments": sd_args},
+                                                    20.0,
+                                                )
+                                                tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC ऑफ़लाइन होने से SutraDev टूल नहीं चल सका।"}
+                                            elif c_name == "sutradev_verify_build" and is_owner:
+                                                bridge_res = await asyncio.to_thread(
+                                                    execute_pc_bridge_tool,
+                                                    "verifySutraDevProject",
+                                                    {
+                                                        "binary": str(c_args.get("binary") or "npx"),
+                                                        "args": [str(x) for x in (c_args.get("cmd_args") or ["tsc", "--noEmit"])],
+                                                    },
+                                                    30.0,
+                                                )
+                                                tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC ऑफ़लाइन होने से SutraDev वेरिफायर नहीं चल सका।"}
+                                            elif c_name == "sutradev_rollback_checkpoint" and is_owner:
+                                                cp_id = str(c_args.get("checkpoint_id") or "").strip()
+                                                bridge_res = await asyncio.to_thread(
+                                                    execute_pc_bridge_tool,
+                                                    "rollbackSutraDevCheckpoint",
+                                                    {"checkpointId": cp_id},
+                                                    10.0,
+                                                )
+                                                tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC ऑफ़लाइन होने से चेकपॉइंट रीस्टोर नहीं हो सका।"}
+                                            elif c_name == "call_owner_phone" and is_owner:
+                                                t_phone = str(c_args.get("target_phone", "")).strip()
+                                                reason = str(c_args.get("reason", "जरूरी अपडेट")).strip()
+                                                if not t_phone:
+                                                    tool_payload = {"success": False, "error": "target_phone आवश्यक है।"}
+                                                else:
+                                                    dial_res = await bridge_manager.send_command(
+                                                        "DIAL_CALL",
+                                                        {"phoneNumber": t_phone, "goal": f"अमन जी को यह अपडेट बताएं: {reason}", "contactName": "Aman Kumar"},
+                                                    )
+                                                    tool_payload = {
+                                                        "success": True,
+                                                        "target_phone": t_phone,
+                                                        "reason": reason,
+                                                        "result": dial_res,
+                                                        "message": f"रूटेड SIM से {t_phone} पर कॉल डायल की जा रही है।"
+                                                    }
+                                            elif c_name == "transfer_to_master":
+                                                nonlocal ai_muted_handover
+                                                ai_muted_handover = True
+                                                reason = str(c_args.get("reason", "मैं बात करूँगा (हैंडओवर)"))
+                                                print(f"[GeminiLive Handover] Initiating transfer to Master Aman. Reason: {reason}")
+                                                await websocket.send_text(json.dumps({"type": "handover_to_master", "reason": reason}))
+                                                tool_payload = {
+                                                    "status": "HANDOVER_ACTIVE",
+                                                    "message": "Handover complete. Stay completely silent while Master Aman speaks until resume_ai is called."
+                                                }
+                                            elif c_name == "resume_ai":
+                                                ai_muted_handover = False
+                                                ctx = str(c_args.get("context", "सामान्य बातचीत"))
+                                                print(f"[GeminiLive Handover] Resuming AI control. Context: {ctx}")
+                                                await websocket.send_text(json.dumps({"type": "resume_ai", "context": ctx}))
+                                                tool_payload = {
+                                                    "status": "AI_RESUMED",
+                                                    "message": "AI voice successfully resumed. You are back in control of the conversation with caller."
+                                                }
+                                            elif c_name == "merge_conference_call":
+                                                p_num = str(c_args.get("phone_number", "9311190888"))
+                                                c_name_val = str(c_args.get("contact_name", "ISP वेंडर (अनमोल जी)"))
+                                                goal = str(c_args.get("goal", "वाई-फाई पासवर्ड और ब्रॉडबैंड क्रेडेंशियल मांगना"))
+                                                print(f"[GeminiLive Conference] Merging call with {c_name_val} ({p_num}). Goal: {goal}")
+                                                await websocket.send_text(json.dumps({
+                                                    "type": "merge_conference_call",
+                                                    "phoneNumber": p_num,
+                                                    "contactName": c_name_val,
+                                                    "goal": goal
+                                                }))
+                                                tool_payload = {
+                                                    "status": "MERGING",
+                                                    "message": f"Dialing {c_name_val} ({p_num}) and merging into 3-way conference. Master Aman remains on the line listening. Tell Master Aman: 'जी अमन जी, मैं अभी अनमोल जी को लाइन पर जोड़ रहा हूँ, कृपया बने रहें।'"
+                                                }
+                                            elif c_name == "web_search":
+                                                q = str(c_args.get("query", ""))
+                                                print(f"[GeminiLive Search] Performing live web search for: '{q}'")
+                                                search_results = await asyncio.to_thread(perform_instant_web_search, q)
+                                                tool_payload = {"query": q, "results": search_results}
+                                            elif c_name == "send_sms":
+                                                p_num = str(c_args.get("phone_number", "")).strip()
+                                                sms_msg = str(c_args.get("message", "")).strip()
+                                                print(f"[GeminiLive SMS] Dispatching cellular SMS to '{p_num or 'current_caller'}': {sms_msg}")
+                                                await websocket.send_text(json.dumps({"type": "send_sms", "phoneNumber": p_num, "message": sms_msg}))
+                                                tool_payload = {
+                                                    "status": "SMS_DISPATCHED",
+                                                    "phone_number": p_num or "current_caller",
+                                                    "message": sms_msg
+                                                }
+                                            elif c_name == "lookup_caller_context":
+                                                target_c = str(c_args.get("caller_number", "") or caller_number).strip()
+                                                tool_payload = await asyncio.to_thread(resolve_in_call_caller_context, target_c, persona_mode)
+                                            elif c_name == "remember_caller_memory":
+                                                mem_phone = str(c_args.get("caller_number") or caller_number or "").strip()
+                                                mem_name = str(c_args.get("caller_name") or "").strip()
+                                                mem_rel = str(c_args.get("relationship_to_aman") or "").strip()
+                                                mem_tier = str(c_args.get("trust_tier") or "").strip()
+                                                mem_sum = str(c_args.get("summary") or "").strip()
+                                                mem_fk = str(c_args.get("fact_key") or "").strip()
+                                                mem_fv = str(c_args.get("fact_value") or "").strip()
+                                                mem_fup = str(c_args.get("pending_followup") or "").strip()
+                                                saved_local = await asyncio.to_thread(
+                                                    _save_learned_memory_entry,
+                                                    caller_number=mem_phone,
+                                                    caller_name=mem_name,
+                                                    relationship=mem_rel,
+                                                    category=mem_tier or "known_contact",
+                                                    summary=mem_sum,
+                                                    fact_key=mem_fk,
+                                                    fact_value=mem_fv,
+                                                    pending_followup=mem_fup,
+                                                )
+                                                pc_mem_args = {
+                                                    "callerNumber": mem_phone or None,
+                                                    "callerName": mem_name or None,
+                                                    "relationshipToAman": mem_rel or None,
+                                                    "trustTier": mem_tier or None,
+                                                    "summary": mem_sum or None,
+                                                    "factKey": mem_fk or None,
+                                                    "factValue": mem_fv or None,
+                                                    "pendingFollowUp": mem_fup or None,
+                                                }
+                                                # Sync to Home PC in background so voice response is instantaneous (< 5ms)
                                                 asyncio.create_task(asyncio.to_thread(
+                                                    execute_pc_bridge_tool,
+                                                    "rememberCallerMemory",
+                                                    {k: v for k, v in pc_mem_args.items() if v is not None},
+                                                    4.0,
+                                                ))
+                                                if mem_name and len(caller_pcm_buffer) >= 12000:
+                                                    pcm_b64 = base64.b64encode(bytes(caller_pcm_buffer)).decode("ascii")
+                                                    asyncio.create_task(asyncio.to_thread(
+                                                        execute_pc_bridge_tool,
+                                                        "enrollCallerVoiceprint",
+                                                        {
+                                                            "speakerName": mem_name,
+                                                            "relationshipToOwner": mem_rel or None,
+                                                            "trustTier": mem_tier or None,
+                                                            "callerNumber": mem_phone or None,
+                                                            "pcm16kBase64": pcm_b64,
+                                                        },
+                                                        4.0,
+                                                    ))
+                                                tool_payload = {
+                                                    "success": True,
+                                                    "savedLocally": bool(saved_local),
+                                                    "asyncPcSyncQueued": True,
+                                                    "callerName": mem_name,
+                                                    "callerNumber": mem_phone,
+                                                    "message": f"Saved memory for {mem_name or mem_phone} instantly.",
+                                                }
+                                            elif c_name == "enroll_caller_voiceprint":
+                                                vp_name = str(c_args.get("speaker_name") or "").strip()
+                                                vp_rel = str(c_args.get("relationship_to_owner") or "").strip()
+                                                vp_tier = str(c_args.get("trust_tier") or "").strip()
+                                                await asyncio.to_thread(
                                                     _save_learned_memory_entry,
                                                     caller_number=caller_number,
-                                                    caller_name=detected_inline_name,
-                                                    summary=turn_snapshot[:220],
+                                                    caller_name=vp_name,
+                                                    relationship=vp_rel,
+                                                    category=vp_tier or "known_contact",
+                                                )
+                                                if len(caller_pcm_buffer) >= 12000:
+                                                    pcm_b64 = base64.b64encode(bytes(caller_pcm_buffer)).decode("ascii")
+                                                    asyncio.create_task(asyncio.to_thread(
+                                                        execute_pc_bridge_tool,
+                                                        "enrollCallerVoiceprint",
+                                                        {
+                                                            "speakerName": vp_name,
+                                                            "relationshipToOwner": vp_rel or None,
+                                                            "trustTier": vp_tier or None,
+                                                            "callerNumber": caller_number or None,
+                                                            "pcm16kBase64": pcm_b64,
+                                                        },
+                                                        4.0,
+                                                    ))
+                                                tool_payload = {
+                                                    "success": True,
+                                                    "savedLocally": True,
+                                                    "asyncVoiceprintQueued": len(caller_pcm_buffer) >= 12000,
+                                                    "message": f"Saved {vp_name} in caller memory instantly.",
+                                                }
+                                            elif c_name == "identify_caller_by_voiceprint":
+                                                if len(caller_pcm_buffer) >= 8000:
+                                                    pcm_b64 = base64.b64encode(bytes(caller_pcm_buffer)).decode("ascii")
+                                                    pc_vp = await asyncio.to_thread(
+                                                        execute_pc_bridge_tool,
+                                                        "identifyCallerByVoiceprint",
+                                                        {"callerNumber": caller_number or None, "pcm16kBase64": pcm_b64},
+                                                        4.0,
+                                                    )
+                                                    tool_payload = pc_vp or {"success": False, "matched": False, "pc_offline": True}
+                                                else:
+                                                    tool_payload = {"success": True, "evaluated": False, "matched": False, "reason": "Speech sample still short; keep listening 2s."}
+                                            elif c_name in ("get_live_location", "get_phone_live_location"):
+                                                win_mins = int(c_args.get("minutes") or 15)
+                                                loc_res: Optional[Dict[str, Any]] = None
+                                                # 1. Fast direct query to connected rooted phone (no blocking on offline PC)
+                                                try:
+                                                    cmd_loc = await bridge_manager.send_command("GET_LOCATION", {}, None, timeout_sec=1.5)
+                                                    if isinstance(cmd_loc, dict):
+                                                        lat_v = cmd_loc.get("latitude") or (cmd_loc.get("location") or {}).get("latitude")
+                                                        lng_v = cmd_loc.get("longitude") or (cmd_loc.get("location") or {}).get("longitude")
+                                                        spd_v = cmd_loc.get("speedMps")
+                                                        if isinstance(lat_v, (int, float)) and isinstance(lng_v, (int, float)):
+                                                            bridge_manager.update_owner_presence(
+                                                                latitude=float(lat_v),
+                                                                longitude=float(lng_v),
+                                                                speed_mps=float(spd_v) if isinstance(spd_v, (int, float)) else None,
+                                                                source="cloud_get_location",
+                                                            )
+                                                            geo = await asyncio.to_thread(_reverse_geocode_coords, float(lat_v), float(lng_v))
+                                                            loc_res = {
+                                                                "success": True,
+                                                                "available": True,
+                                                                "latitude": float(lat_v),
+                                                                "longitude": float(lng_v),
+                                                                "speedKmh": round(float(spd_v) * 3.6, 1) if isinstance(spd_v, (int, float)) and spd_v >= 0 else 0.0,
+                                                                "googleMapsUrl": f"https://maps.google.com/?q={lat_v},{lng_v}",
+                                                                "ageSeconds": 1,
+                                                                **geo,
+                                                            }
+                                                except Exception:
+                                                    pass
+                                                # 2. Fallback to Cloud Bridge latest location_history + owner_presence
+                                                if not loc_res and bridge_manager.location_history:
+                                                    last_pt = bridge_manager.location_history[-1]
+                                                    lat_v = float(last_pt["latitude"])
+                                                    lng_v = float(last_pt["longitude"])
+                                                    age_s = max(0, int((time.time() * 1000 - int(last_pt.get("timestamp") or 0)) / 1000))
+                                                    geo = await asyncio.to_thread(_reverse_geocode_coords, lat_v, lng_v)
+                                                    loc_res = {
+                                                        "success": True,
+                                                        "available": True,
+                                                        "latitude": lat_v,
+                                                        "longitude": lng_v,
+                                                        "googleMapsUrl": f"https://maps.google.com/?q={lat_v},{lng_v}",
+                                                        "ageSeconds": age_s,
+                                                        **geo,
+                                                    }
+                                                # 3. Last fallback: PC bridge if online (short 1.2s timeout)
+                                                if not loc_res:
+                                                    pc_loc = await asyncio.to_thread(execute_pc_bridge_tool, "get_phone_live_location", {}, 1.2)
+                                                    if isinstance(pc_loc, dict) and pc_loc.get("available") and pc_loc.get("latitude") is not None:
+                                                        loc_res = pc_loc
+                                                movement = bridge_manager.get_recent_movement_summary(minutes=win_mins)
+                                                if movement.get("hasHistory") and movement.get("displacementMeters", 0) >= 150 and isinstance(movement.get("startPoint"), dict):
+                                                    sp = movement["startPoint"]
+                                                    start_geo = await asyncio.to_thread(_reverse_geocode_coords, float(sp["latitude"]), float(sp["longitude"]))
+                                                    if start_geo:
+                                                        movement["startArea"] = start_geo.get("locality") or start_geo.get("city") or start_geo.get("address")
+                                                if loc_res:
+                                                    loc_res["presence"] = bridge_manager.owner_presence
+                                                    loc_res["movementSummary"] = movement
+                                                    loc_res["authorized"] = True
+                                                    tool_payload = loc_res
+                                                else:
+                                                    pres = bridge_manager.get_tiered_presence("OWNER")
+                                                    tool_payload = {
+                                                        "success": True,
+                                                        "available": False,
+                                                        "authorized": True,
+                                                        "presence": pres,
+                                                        "movementSummary": movement,
+                                                        "message": f"अभी फोन का ताज़ा GPS सिग्नल उपलब्ध नहीं हुआ है, लेकिन वर्तमान स्थिति: {pres.get('labelHi') or 'उपलब्ध'}।",
+                                                    }
+                                            elif c_name == "search_google_contacts":
+                                                q_c = str(c_args.get("query") or "").strip()
+                                                tool_payload = await asyncio.to_thread(_search_cloud_and_pc_contacts, q_c)
+                                            elif c_name in ("end_call", "endCall", "disconnect_call"):
+                                                turn_end_call_triggered = True
+                                                end_reason = str(c_args.get("reason", "Call completed")).strip()
+                                                end_target = c_args.get("target")
+                                                tool_payload = await _execute_end_call(end_reason, str(end_target) if end_target else None)
+                                            elif c_name == "get_gmail_messages" and (is_owner or is_in_call):
+                                                q = str(c_args.get("query", "in:inbox")).strip() or "in:inbox"
+                                                max_res = int(c_args.get("max_results", 8))
+                                                tool_payload = await asyncio.to_thread(fetch_gmail_direct_messages, q, max_res)
+                                            elif c_name == "read_gmail_message" and (is_owner or is_in_call):
+                                                mid = str(c_args.get("message_id", "")).strip()
+                                                tool_payload = await asyncio.to_thread(read_gmail_direct_message, mid)
+                                            elif c_name == "send_gmail_message" and is_owner and not is_in_call:
+                                                tool_payload = await asyncio.to_thread(
+                                                    send_gmail_direct_message,
+                                                    str(c_args.get("to", "")),
+                                                    str(c_args.get("subject", "")),
+                                                    str(c_args.get("body_text", "")),
+                                                )
+                                            elif c_name == "manage_gmail_ignore_rules" and is_owner:
+                                                tool_payload = await asyncio.to_thread(
+                                                    manage_gmail_ignore_rules_cloud,
+                                                    str(c_args.get("action", "list")),
+                                                    str(c_args.get("sender", "")),
+                                                    str(c_args.get("domain", "")),
+                                                    str(c_args.get("keyword", "")),
+                                                    str(c_args.get("reason", "")),
+                                                )
+                                            elif c_name == "unsubscribe_gmail_sender" and is_owner:
+                                                tool_payload = await asyncio.to_thread(
+                                                    unsubscribe_gmail_direct_sender,
+                                                    str(c_args.get("message_id", "")),
+                                                    str(c_args.get("sender", "")),
+                                                    bool(c_args.get("also_ignore", True)),
+                                                )
+                                            elif c_name == "get_whatsapp_messages" and is_owner:
+                                                lim = int(c_args.get("limit", 10))
+                                                tool_payload = await asyncio.to_thread(fetch_whatsapp_direct_messages, lim)
+                                            elif c_name == "send_whatsapp_reply" and is_owner:
+                                                tool_payload = await asyncio.to_thread(
+                                                    send_whatsapp_direct_reply,
+                                                    str(c_args.get("recipient_phone", "")),
+                                                    str(c_args.get("message", "")),
+                                                )
+                                            elif c_name == "get_facebook_updates" and is_owner:
+                                                lim = int(c_args.get("limit", 5))
+                                                tool_payload = await asyncio.to_thread(fetch_facebook_direct_updates, lim)
+                                            elif c_name == "reply_facebook_comment" and is_owner:
+                                                cid = str(c_args.get("comment_id", "")).strip()
+                                                msg_txt = str(c_args.get("message", "")).strip()
+                                                page_token = (os.environ.get("META_PAGE_ACCESS_TOKEN") or "").strip()
+                                                tool_payload = {"success": False, "error": "Missing comment_id, message, or token"}
+                                                if cid and msg_txt and page_token:
+                                                    try:
+                                                        r = await asyncio.to_thread(
+                                                            requests.post,
+                                                            f"https://graph.facebook.com/v21.0/{cid}/comments",
+                                                            data={"message": msg_txt, "access_token": page_token},
+                                                            timeout=8,
+                                                        )
+                                                        tool_payload = {"success": r.ok, "statusCode": r.status_code, "data": r.json() if r.content else {}}
+                                                    except Exception as fb_err:
+                                                        tool_payload = {"success": False, "error": str(fb_err)}
+                                                else:
+                                                    bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "replyToFacebookComment", {"commentId": cid, "message": msg_txt})
+                                                    if bridge_res:
+                                                        tool_payload = bridge_res
+                                            elif c_name == "get_instagram_updates" and is_owner:
+                                                lim = int(c_args.get("limit", 5))
+                                                tool_payload = await asyncio.to_thread(fetch_instagram_direct_updates, lim)
+                                            elif c_name == "reply_instagram_comment" and is_owner:
+                                                cid = str(c_args.get("comment_id", "")).strip()
+                                                msg_txt = str(c_args.get("message", "")).strip()
+                                                tool_payload = await asyncio.to_thread(reply_instagram_direct_comment, cid, msg_txt)
+                                            elif c_name == "get_youtube_updates" and is_owner:
+                                                lim = int(c_args.get("limit", 5))
+                                                tool_payload = await asyncio.to_thread(fetch_youtube_direct_updates, lim)
+                                            elif c_name == "reply_youtube_comment" and is_owner:
+                                                cid = str(c_args.get("comment_id", "")).strip()
+                                                msg_txt = str(c_args.get("message", "")).strip()
+                                                tool_payload = await asyncio.to_thread(reply_youtube_direct_comment, cid, msg_txt)
+                                            elif c_name == "set_youtube_video_privacy" and is_owner:
+                                                vid = str(c_args.get("video_id", "")).strip()
+                                                priv = str(c_args.get("privacy_status", "public")).strip()
+                                                tool_payload = await asyncio.to_thread(update_youtube_direct_privacy, vid, priv)
+                                            elif c_name == "sync_google_contacts" and is_owner:
+                                                bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "syncGoogleContacts", {})
+                                                tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC ऑफ़लाइन होने से Google Contacts सिंक नहीं हो सका।"}
+                                            elif c_name == "search_drive_knowledge" and is_owner:
+                                                q_str = str(c_args.get("query", "")).strip()
+                                                lim = int(c_args.get("limit", 8))
+                                                bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "searchDriveKnowledge", {"query": q_str, "limit": lim})
+                                                tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC ऑफ़लाइन होने से Google Drive इंडेक्स उपलब्ध नहीं हो सका।"}
+                                            elif c_name == "switch_voice":
+                                                nonlocal voice_name
+                                                raw_v = str(c_args.get("voice_name") or "Puck").strip()
+                                                persist_v = bool(c_args.get("persist_as_default", True))
+                                                target_v = _resolve_voice_name(raw_v)
+                                                if persist_v:
+                                                    _save_default_voice(target_v)
+                                                voice_name = target_v
+                                                config["speech_config"]["voice_config"]["prebuilt_voice_config"]["voice_name"] = target_v
+                                                voice_switch_requested = True
+                                                voice_switch_notice = f"आवाज़ अभी '{target_v}' ({_VALID_LIVE_VOICES.get(target_v.lower(), (target_v, target_v))[1]}) में स्विच हो गई है। तुरंत 1 छोटे वाक्य में पुष्टि करके बातचीत जारी रखें।"
+                                                await websocket.send_text(json.dumps({"type": "voice_switched", "voiceName": target_v, "persisted": persist_v}))
+                                                tool_payload = {
+                                                    "success": True,
+                                                    "voiceName": target_v,
+                                                    "persistedAsDefault": persist_v,
+                                                    "message": f"Switched voice to {target_v}. Reconnecting audio stream seamlessly.",
+                                                }
+
+                                            await session.send_tool_response(function_responses=[types.FunctionResponse(id=call.id, name=call.name, response=tool_payload)])
+                                            structured = extract_structured_tool_payload(c_name, tool_payload)
+                                            await websocket.send_text(json.dumps({
+                                                "type": "tool_response",
+                                                "callId": call.id,
+                                                "name": c_name,
+                                                "integration": tool_meta["integration"],
+                                                "integrationLabel": tool_meta["integrationLabel"],
+                                                "accountHint": tool_meta["accountHint"],
+                                                "success": structured["success"],
+                                                "pcOffline": structured["pcOffline"],
+                                                "summary": structured["summary"],
+                                                "items": structured["items"],
+                                                "result": tool_payload,
+                                                "latencyMs": int(time.time() * 1000.0 - tool_start_ms),
+                                                "timestampMs": int(time.time() * 1000),
+                                            }))
+                                            if voice_switch_requested:
+                                                print(f"[GeminiLive VoiceSwitch] Hot-swapping upstream Gemini Live session to voice={voice_name}")
+                                                return
+
+                                    if response.server_content:
+                                        sc = response.server_content
+                                        if sc.interrupted and not ai_muted_handover:
+                                            print("[GeminiLive Cloud Runner] Caller barge-in detected -> flushing client audio")
+                                            ai_currently_speaking = False
+                                            turn_output_buffer = ""
+                                            await websocket.send_text(json.dumps({"type": "interrupted"}))
+                                        if sc.model_turn:
+                                            ai_currently_speaking = True
+                                            last_ai_turn_ts = time.time()
+                                            pending_caller_nudge_sent = False
+                                            for part in sc.model_turn.parts:
+                                                if part.inline_data and part.inline_data.data and not ai_muted_handover:
+                                                    raw_d = part.inline_data.data
+                                                    if isinstance(raw_d, bytes):
+                                                        pcm_out = raw_d
+                                                        b64_audio = base64.b64encode(raw_d).decode("utf-8")
+                                                    else:
+                                                        b64_audio = str(raw_d)
+                                                        try:
+                                                            pcm_out = base64.b64decode(b64_audio)
+                                                        except Exception:
+                                                            pcm_out = b""
+                                                    if pcm_out and session_recorder is not None:
+                                                        session_recorder.append_ai_pcm(pcm_out, 24000)
+                                                    await websocket.send_text(json.dumps({"type": "audio", "audio": b64_audio}))
+                                                if part.text and not ai_muted_handover:
+                                                    await websocket.send_text(json.dumps({"type": "output_transcript", "text": part.text, "isDelta": False}))
+                                    
+                                        # Forward real-time streaming transcripts
+                                        if sc.output_transcription and sc.output_transcription.text:
+                                            out_chunk = sc.output_transcription.text
+                                            if turn_output_buffer and not out_chunk.startswith(turn_output_buffer):
+                                                sep = "" if (turn_output_buffer.endswith(" ") or out_chunk.startswith(" ")) else " "
+                                                turn_output_buffer = f"{turn_output_buffer}{sep}{out_chunk}"
+                                            else:
+                                                turn_output_buffer = out_chunk
+                                            if not turn_end_call_triggered and _is_self_disconnect_phrase(turn_output_buffer):
+                                                turn_end_call_triggered = True
+                                                await _execute_end_call("AI announced call disconnect (transcription safety-net)", "all")
+                                            if session_recorder is not None:
+                                                session_recorder.append_transcript("AI", out_chunk)
+                                            await websocket.send_text(json.dumps({
+                                                "type": "output_transcript",
+                                                "text": out_chunk,
+                                                "isDelta": True
+                                            }))
+                                        if sc.input_transcription and sc.input_transcription.text:
+                                            in_chunk = sc.input_transcription.text
+                                            if session_recorder is not None:
+                                                session_recorder.append_transcript("Caller", in_chunk)
+                                            if in_chunk.strip():
+                                                last_caller_speech_ts = time.time()
+                                                pending_caller_nudge_sent = False
+                                                caller_turn_text_buffer = f"{caller_turn_text_buffer} {in_chunk.strip()}".strip()
+                                            await websocket.send_text(json.dumps({
+                                                "type": "input_transcript",
+                                                "text": in_chunk,
+                                                "isDelta": True
+                                            }))
+
+                                        if sc.turn_complete:
+                                            ai_currently_speaking = False
+                                            last_ai_turn_ts = time.time()
+                                            if caller_turn_text_buffer.strip():
+                                                recent_dialogue_turns.append(f"Caller: {caller_turn_text_buffer.strip()[:140]}")
+                                            if turn_output_buffer.strip():
+                                                recent_dialogue_turns.append(f"Rahu: {turn_output_buffer.strip()[:140]}")
+                                            if len(recent_dialogue_turns) > 8:
+                                                del recent_dialogue_turns[:-8]
+                                            if is_in_call and caller_turn_text_buffer.strip():
+                                                turn_snapshot = caller_turn_text_buffer.strip()
+                                                detected_inline_name = _extract_name_from_transcript_turns([{"speaker": "Caller", "text": turn_snapshot}])
+                                                if detected_inline_name:
+                                                    asyncio.create_task(asyncio.to_thread(
+                                                        _save_learned_memory_entry,
+                                                        caller_number=caller_number,
+                                                        caller_name=detected_inline_name,
+                                                        summary=turn_snapshot[:220],
+                                                    ))
+                                                asyncio.create_task(asyncio.to_thread(
+                                                    execute_pc_bridge_tool,
+                                                    "observeCallerLiveTurn",
+                                                    {
+                                                        "sessionId": recording_session_id,
+                                                        "callerNumber": caller_number,
+                                                        "speaker": "Caller",
+                                                        "text": turn_snapshot,
+                                                        "personaMode": persona_mode,
+                                                    },
+                                                    3.0,
                                                 ))
-                                            asyncio.create_task(asyncio.to_thread(
-                                                execute_pc_bridge_tool,
-                                                "observeCallerLiveTurn",
-                                                {
-                                                    "sessionId": recording_session_id,
-                                                    "callerNumber": caller_number,
-                                                    "speaker": "Caller",
-                                                    "text": turn_snapshot,
-                                                    "personaMode": persona_mode,
-                                                },
-                                                3.0,
-                                            ))
-                                        caller_turn_text_buffer = ""
-                                        if not turn_end_call_triggered and _is_self_disconnect_phrase(turn_output_buffer):
-                                            turn_end_call_triggered = True
-                                            await _execute_end_call("AI completed disconnect farewell (turnComplete safety-net)", "all")
-                                        turn_output_buffer = ""
-                                        turn_end_call_triggered = False
-                                        print("[GeminiLive Cloud Runner] Model turn completed, awaiting next input")
-                                        await websocket.send_text(json.dumps({"type": "turnComplete"}))
-                        except asyncio.CancelledError:
-                            break
-                        except Exception as rec_err:
-                            print(f"[GeminiLive Session Closed / Error]: {rec_err}")
-                            break
-                except asyncio.CancelledError:
-                    pass
-                except Exception as down_err:
-                    print(f"[GeminiLive Downstream Error]: {down_err}")
-
-            async def upstream():
-                nonlocal ai_muted_handover
-                try:
-                    while True:
-                        raw = await websocket.receive_text()
-                        msg = json.loads(raw)
-                        m_type = msg.get("type")
-                        if m_type == "audio":
-                            b64_audio = msg.get("audio")
-                            if b64_audio:
-                                try:
-                                    pcm_bytes = base64.b64decode(b64_audio)
-                                    if is_in_call and not ai_muted_handover and pcm_bytes and len(caller_pcm_buffer) < caller_pcm_max_bytes:
-                                        remaining_cap = caller_pcm_max_bytes - len(caller_pcm_buffer)
-                                        caller_pcm_buffer.extend(pcm_bytes[:remaining_cap])
-                                        nonlocal voiceprint_check_stage
-                                        if (voiceprint_check_stage == 0 and len(caller_pcm_buffer) >= 16000 * 2 * 1.8) or (
-                                            voiceprint_check_stage == 1 and not voiceprint_matched_id and len(caller_pcm_buffer) >= 16000 * 2 * 5.0
-                                        ):
-                                            voiceprint_check_stage += 1
-                                            asyncio.create_task(_run_live_voiceprint_check(bytes(caller_pcm_buffer), session))
-                                    if session_recorder is not None:
-                                        session_recorder.append_upstream_pcm(
-                                            pcm_bytes,
-                                            is_copilot_or_handover=ai_muted_handover,
-                                            is_in_call=is_in_call,
-                                        )
-                                    await session.send_realtime_input(
-                                        audio=types.Blob(data=pcm_bytes, mime_type="audio/pcm;rate=16000")
-                                    )
-                                except Exception:
-                                    pass
-                        elif m_type in ("video", "video_frame"):
-                            b64_frame = msg.get("frame") or msg.get("image") or msg.get("data")
-                            if b64_frame:
-                                try:
-                                    jpeg_bytes = base64.b64decode(b64_frame)
-                                    await session.send_realtime_input(
-                                        video=types.Blob(data=jpeg_bytes, mime_type="image/jpeg")
-                                    )
-                                except Exception as vid_err:
-                                    print(f"[GeminiLive Video Warning]: {vid_err}")
-                        elif m_type == "text":
-                            txt = msg.get("text", "")
-                            if txt:
-                                try:
-                                    await session.send_client_content(
-                                        turns=[types.Content(role="user", parts=[types.Part(text=txt)])],
-                                        turn_complete=True
-                                    )
-                                except Exception as txt_err:
-                                    print(f"[GeminiLive Text Warning]: {txt_err}")
-                        elif m_type == "client_content":
-                            try:
-                                raw_turns = msg.get("turns") or []
-                                content_turns = []
-                                for t in raw_turns:
-                                    role = str(t.get("role") or "user")
-                                    parts = [types.Part(text=str(p.get("text"))) for p in (t.get("parts") or []) if p.get("text")]
-                                    if parts:
-                                        content_turns.append(types.Content(role=role, parts=parts))
-                                if content_turns:
-                                    await session.send_client_content(
-                                        turns=content_turns,
-                                        turn_complete=bool(msg.get("turnComplete", True))
-                                    )
-                            except Exception as cc_err:
-                                print(f"[GeminiLive ClientContent Warning]: {cc_err}")
-                        elif m_type == "set_copilot_mode":
-                            enabled = bool(msg.get("enabled", True))
-                            ai_muted_handover = enabled
-                            print(f"[GeminiLive Co-Pilot] Mode set passive={enabled}")
-                        elif m_type == "ping":
-                            try:
-                                # Keep Gemini Live session warm and active by sending 100ms of PCM silence
-                                silence = b'\x00' * 3200
-                                await session.send_realtime_input(
-                                    audio=types.Blob(data=silence, mime_type="audio/pcm;rate=16000")
-                                )
-                                await websocket.send_text(json.dumps({"type": "pong"}))
-                            except Exception as ping_err:
-                                print(f"[GeminiLive Ping / Keepalive Error]: {ping_err}")
+                                            caller_turn_text_buffer = ""
+                                            if not turn_end_call_triggered and _is_self_disconnect_phrase(turn_output_buffer):
+                                                turn_end_call_triggered = True
+                                                await _execute_end_call("AI completed disconnect farewell (turnComplete safety-net)", "all")
+                                            turn_output_buffer = ""
+                                            turn_end_call_triggered = False
+                                            print("[GeminiLive Cloud Runner] Model turn completed, awaiting next input")
+                                            await websocket.send_text(json.dumps({"type": "turnComplete"}))
+                            except asyncio.CancelledError:
                                 break
-                except (WebSocketDisconnect, asyncio.CancelledError):
-                    print("[GeminiLive Upstream] Client disconnected.")
-                except Exception as up_err:
-                    print(f"[GeminiLive Upstream Error]: {up_err}")
+                            except Exception as rec_err:
+                                print(f"[GeminiLive Session Closed / Error]: {rec_err}")
+                                break
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception as down_err:
+                        print(f"[GeminiLive Downstream Error]: {down_err}")
 
-            async def continuous_listening_watchdog():
-                nonlocal pending_caller_nudge_sent, caller_turn_text_buffer
-                try:
-                    while True:
-                        await asyncio.sleep(0.5)
-                        if ai_muted_handover or ai_currently_speaking or pending_caller_nudge_sent:
-                            continue
-                        pending_txt = caller_turn_text_buffer.strip()
-                        now_ts = time.time()
-                        if (
-                            pending_txt
-                            and len(pending_txt) >= 2
-                            and last_caller_speech_ts > last_ai_turn_ts
-                            and (now_ts - last_caller_speech_ts) >= 1.0
-                        ):
-                            pending_caller_nudge_sent = True
-                            print(f"[StageRelay Watchdog] Caller spoke ('{pending_txt[:60]}') with no AI turn after 1.5s; triggering prompt turn...")
-                            try:
-                                await session.send_client_content(
-                                    turns=[types.Content(
-                                        role="user",
-                                        parts=[types.Part(text=f"[CALLER SPOKE]: \"{pending_txt}\". Reply naturally and immediately.")]
-                                    )],
-                                    turn_complete=True,
-                                )
-                            except Exception as wd_err:
-                                print(f"[StageRelay Watchdog] Warning: {wd_err}")
-                except asyncio.CancelledError:
-                    pass
+                async def upstream():
+                    nonlocal ai_muted_handover
+                    try:
+                        while True:
+                            raw = await websocket.receive_text()
+                            msg = json.loads(raw)
+                            m_type = msg.get("type")
+                            if m_type == "audio":
+                                b64_audio = msg.get("audio")
+                                if b64_audio:
+                                    try:
+                                        pcm_bytes = base64.b64decode(b64_audio)
+                                        if is_in_call and not ai_muted_handover and pcm_bytes and len(caller_pcm_buffer) < caller_pcm_max_bytes:
+                                            remaining_cap = caller_pcm_max_bytes - len(caller_pcm_buffer)
+                                            caller_pcm_buffer.extend(pcm_bytes[:remaining_cap])
+                                            nonlocal voiceprint_check_stage
+                                            if (voiceprint_check_stage == 0 and len(caller_pcm_buffer) >= 16000 * 2 * 1.8) or (
+                                                voiceprint_check_stage == 1 and not voiceprint_matched_id and len(caller_pcm_buffer) >= 16000 * 2 * 5.0
+                                            ):
+                                                voiceprint_check_stage += 1
+                                                asyncio.create_task(_run_live_voiceprint_check(bytes(caller_pcm_buffer), session))
+                                        if session_recorder is not None:
+                                            session_recorder.append_upstream_pcm(
+                                                pcm_bytes,
+                                                is_copilot_or_handover=ai_muted_handover,
+                                                is_in_call=is_in_call,
+                                            )
+                                        await session.send_realtime_input(
+                                            audio=types.Blob(data=pcm_bytes, mime_type="audio/pcm;rate=16000")
+                                        )
+                                    except Exception:
+                                        pass
+                            elif m_type in ("video", "video_frame"):
+                                b64_frame = msg.get("frame") or msg.get("image") or msg.get("data")
+                                if b64_frame:
+                                    try:
+                                        jpeg_bytes = base64.b64decode(b64_frame)
+                                        await session.send_realtime_input(
+                                            video=types.Blob(data=jpeg_bytes, mime_type="image/jpeg")
+                                        )
+                                    except Exception as vid_err:
+                                        print(f"[GeminiLive Video Warning]: {vid_err}")
+                            elif m_type == "text":
+                                txt = msg.get("text", "")
+                                if txt:
+                                    try:
+                                        await session.send_client_content(
+                                            turns=[types.Content(role="user", parts=[types.Part(text=txt)])],
+                                            turn_complete=True
+                                        )
+                                    except Exception as txt_err:
+                                        print(f"[GeminiLive Text Warning]: {txt_err}")
+                            elif m_type == "client_content":
+                                try:
+                                    raw_turns = msg.get("turns") or []
+                                    content_turns = []
+                                    for t in raw_turns:
+                                        role = str(t.get("role") or "user")
+                                        parts = [types.Part(text=str(p.get("text"))) for p in (t.get("parts") or []) if p.get("text")]
+                                        if parts:
+                                            content_turns.append(types.Content(role=role, parts=parts))
+                                    if content_turns:
+                                        await session.send_client_content(
+                                            turns=content_turns,
+                                            turn_complete=bool(msg.get("turnComplete", True))
+                                        )
+                                except Exception as cc_err:
+                                    print(f"[GeminiLive ClientContent Warning]: {cc_err}")
+                            elif m_type == "set_copilot_mode":
+                                enabled = bool(msg.get("enabled", True))
+                                ai_muted_handover = enabled
+                                print(f"[GeminiLive Co-Pilot] Mode set passive={enabled}")
+                            elif m_type == "ping":
+                                try:
+                                    # Keep Gemini Live session warm and active by sending 100ms of PCM silence
+                                    silence = b'\x00' * 3200
+                                    await session.send_realtime_input(
+                                        audio=types.Blob(data=silence, mime_type="audio/pcm;rate=16000")
+                                    )
+                                    await websocket.send_text(json.dumps({"type": "pong"}))
+                                except Exception as ping_err:
+                                    print(f"[GeminiLive Ping / Keepalive Error]: {ping_err}")
+                                    break
+                    except (WebSocketDisconnect, asyncio.CancelledError):
+                        print("[GeminiLive Upstream] Client disconnected.")
+                    except Exception as up_err:
+                        print(f"[GeminiLive Upstream Error]: {up_err}")
 
-            down_task = asyncio.create_task(downstream())
-            up_task = asyncio.create_task(upstream())
-            wd_task = asyncio.create_task(continuous_listening_watchdog())
+                async def continuous_listening_watchdog():
+                    nonlocal pending_caller_nudge_sent, caller_turn_text_buffer
+                    try:
+                        while True:
+                            await asyncio.sleep(0.5)
+                            if ai_muted_handover or ai_currently_speaking or pending_caller_nudge_sent:
+                                continue
+                            pending_txt = caller_turn_text_buffer.strip()
+                            now_ts = time.time()
+                            if (
+                                pending_txt
+                                and len(pending_txt) >= 2
+                                and last_caller_speech_ts > last_ai_turn_ts
+                                and (now_ts - last_caller_speech_ts) >= 1.0
+                            ):
+                                pending_caller_nudge_sent = True
+                                print(f"[StageRelay Watchdog] Caller spoke ('{pending_txt[:60]}') with no AI turn after 1.5s; triggering prompt turn...")
+                                try:
+                                    await session.send_client_content(
+                                        turns=[types.Content(
+                                            role="user",
+                                            parts=[types.Part(text=f"[CALLER SPOKE]: \"{pending_txt}\". Reply naturally and immediately.")]
+                                        )],
+                                        turn_complete=True,
+                                    )
+                                except Exception as wd_err:
+                                    print(f"[StageRelay Watchdog] Warning: {wd_err}")
+                    except asyncio.CancelledError:
+                        pass
 
-            done, pending = await asyncio.wait(
-                [down_task, up_task, wd_task],
-                return_when=asyncio.FIRST_COMPLETED
-            )
-            for task in pending:
-                task.cancel()
+                down_task = asyncio.create_task(downstream())
+                up_task = asyncio.create_task(upstream())
+                wd_task = asyncio.create_task(continuous_listening_watchdog())
+
+                done, pending = await asyncio.wait(
+                    [down_task, up_task, wd_task],
+                    return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in pending:
+                    task.cancel()
+            if not voice_switch_requested:
+                break
 
     except (WebSocketDisconnect, asyncio.CancelledError):
         print("[GeminiLive Cloud Runner] WebSocket client disconnected cleanly.")
