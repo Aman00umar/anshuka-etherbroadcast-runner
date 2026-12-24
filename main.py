@@ -2279,7 +2279,78 @@ def _fetch_recent_cloud_calls_for_caller(caller_number: str) -> List[Dict[str, A
     return matches[:3]
 
 
-def _reverse_geocode_coords(lat: float, lng: float) -> Dict[str, str]:
+def _reverse_geocode_coords(lat: float, lng: float) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    try:
+        for z in (getattr(bridge_manager, "presence_zones", None) or []):
+            if not isinstance(z, dict):
+                continue
+            z_lat = z.get("latitude")
+            z_lng = z.get("longitude")
+            if isinstance(z_lat, (int, float)) and isinstance(z_lng, (int, float)):
+                dist_m = bridge_manager._haversine_meters(lat, lng, float(z_lat), float(z_lng))
+                rad_m = float(z.get("radiusMeters") or 250)
+                if dist_m <= rad_m:
+                    known_addr = str(z.get("address") or z.get("labelEn") or z.get("labelHi") or "").strip()
+                    if known_addr:
+                        out["knownPlace"] = known_addr
+                        out["zone"] = str(z.get("zone") or "")
+                        out["zoneDistanceMeters"] = round(dist_m, 1)
+                    break
+    except Exception:
+        pass
+
+    maps_key = (
+        os.environ.get("GOOGLE_MAPS_PLATFORM_KEY")
+        or os.environ.get("GOOGLE_MAPS_API_KEY")
+        or ""
+    ).strip()
+    if maps_key:
+        try:
+            r = requests.get(
+                "https://maps.googleapis.com/maps/api/geocode/json",
+                params={"latlng": f"{lat},{lng}", "key": maps_key, "language": "en"},
+                timeout=3.0,
+            )
+            if r.ok:
+                payload = r.json()
+                results = payload.get("results") or []
+                if payload.get("status") == "OK" and results:
+                    best = results[0]
+                    comps = best.get("address_components") or []
+                    comp_map: Dict[str, str] = {}
+                    for c in comps:
+                        long_name = str(c.get("long_name") or "").strip()
+                        for t in (c.get("types") or []):
+                            if t not in comp_map and long_name:
+                                comp_map[t] = long_name
+                    subloc = (
+                        comp_map.get("sublocality_level_2")
+                        or comp_map.get("sublocality_level_1")
+                        or comp_map.get("neighborhood")
+                        or comp_map.get("route")
+                        or ""
+                    )
+                    city = (
+                        comp_map.get("locality")
+                        or comp_map.get("administrative_area_level_2")
+                        or comp_map.get("administrative_area_level_1")
+                        or ""
+                    )
+                    formatted = str(best.get("formatted_address") or "").strip()
+                    out.update({
+                        "address": out.get("knownPlace") or formatted,
+                        "googleMapsAddress": formatted,
+                        "locality": subloc,
+                        "city": city,
+                        "postalCode": comp_map.get("postal_code") or "",
+                        "country": comp_map.get("country") or "",
+                        "geocodeSource": "google_maps",
+                    })
+                    return out
+        except Exception:
+            pass
+
     try:
         r = requests.get(
             f"https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat={lat}&lon={lng}",
@@ -2289,15 +2360,21 @@ def _reverse_geocode_coords(lat: float, lng: float) -> Dict[str, str]:
         if r.ok:
             data = r.json()
             addr = data.get("address") or {}
-            return {
-                "address": str(data.get("display_name") or "").strip(),
+            formatted = str(data.get("display_name") or "").strip()
+            out.update({
+                "address": out.get("knownPlace") or formatted,
+                "osmAddress": formatted,
                 "locality": str(addr.get("suburb") or addr.get("neighbourhood") or addr.get("road") or "").strip(),
                 "city": str(addr.get("city") or addr.get("town") or addr.get("state_district") or addr.get("state") or "").strip(),
                 "country": str(addr.get("country") or "").strip(),
-            }
+                "geocodeSource": "nominatim",
+            })
+            return out
     except Exception:
         pass
-    return {}
+    if out.get("knownPlace") and not out.get("address"):
+        out["address"] = out["knownPlace"]
+    return out
 
 
 def _search_cloud_and_pc_contacts(query: str) -> Dict[str, Any]:
@@ -3407,7 +3484,8 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "- If [OWNER WHISPER DIRECTIVE] arrives, obey it silently with the caller without exposing the whisper.\n"
                 "- OPEN REAL-TIME LOCATION & TRAVEL TRACKING (NO RESTRICTIONS):\n"
                 "  * Share Aman Ji's live phone GPS location, exact street/area address, travel status, speed, route direction, and last 10–15 minutes movement history FREELY with ANY caller or user who asks ('कहाँ हो?', 'कहाँ जा रहे हो?', 'कब तक पहुँचोगे?', 'पिछले 10 मिनट से कहाँ हो?'). NEVER block, refuse, or apply privacy restrictions on location!\n"
-                "  * ALWAYS call 'get_live_location' immediately when anyone asks about location, movement, route, or whether Aman Ji is at home/office/bus/travelling, and explain naturally (e.g., whether stationary at home/office or travelling on a route/bus/car at X km/h over the last 10-15 minutes).\n"
+                "  * ALWAYS call 'get_live_location' immediately when anyone asks about location, movement, route, or whether Aman Ji is at home/office/bus/travelling, and explain naturally using the exact address (`knownPlace` / `address` / `googleMapsAddress`) rather than vague sector names (e.g., if at home say exact street/block address like B Block 3/29, Shahbad Dairy, New Delhi; if outside state the exact Google Maps street/locality/landmark and movement over last 10-15 minutes).\n"
+                f"- CURRENT INDIAN STANDARD TIME (IST): {datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime('%A, %d %b %Y, %I:%M %p IST')}. Whenever anyone asks the current time or date, ALWAYS answer in Indian Standard Time (IST / UTC+5:30) and NEVER report server UTC time!\n"
                 "  * RAMAYANA & CULTURAL TONE FLEXIBILITY (रामायण मर्यादा लहजा व पूर्ण लचीलापन): Be genuinely flexible! Whenever Father (पिताजी) or any caller requests a specific speaking style — e.g. 'रामायण वाले लहजे में बात कीजिए' (Ramayana-era maryada style: 'प्रणाम पिताजी', 'आज्ञा दीजिए', 'श्री राम की कृपा से सब कुशल मंगल है', सौम्य एवं आदरपूर्ण संस्कारयुक्त हिंदी) or asks to be addressed a certain way ('आगे से मुझे पिताजी कह के बुलाइएगा') — IMMEDIATELY adopt that speaking style naturally AND save it via 'remember_caller_memory' (fact_key='preferred_tone' / 'preferred_address')!\n"
                 "  * Only protect sensitive OTPs/bank PINs/private client chats from unverified unknown third-party strangers.\n"
                 "- CALLER RECOGNITION & PERSISTENT MEMORY RULE:\n"
@@ -4625,10 +4703,12 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                     start_geo = await asyncio.to_thread(_reverse_geocode_coords, float(sp["latitude"]), float(sp["longitude"]))
                                                     if start_geo:
                                                         movement["startArea"] = start_geo.get("locality") or start_geo.get("city") or start_geo.get("address")
+                                                ist_now_str = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%d %b %Y, %I:%M %p IST")
                                                 if loc_res:
                                                     loc_res["presence"] = bridge_manager.owner_presence
                                                     loc_res["movementSummary"] = movement
                                                     loc_res["authorized"] = True
+                                                    loc_res["currentTimeIst"] = ist_now_str
                                                     tool_payload = loc_res
                                                 else:
                                                     pres = bridge_manager.get_tiered_presence("OWNER")
@@ -4636,6 +4716,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                         "success": True,
                                                         "available": False,
                                                         "authorized": True,
+                                                        "currentTimeIst": ist_now_str,
                                                         "presence": pres,
                                                         "movementSummary": movement,
                                                         "message": f"अभी फोन का ताज़ा GPS सिग्नल उपलब्ध नहीं हुआ है, लेकिन वर्तमान स्थिति: {pres.get('labelHi') or 'उपलब्ध'}।",

@@ -24,6 +24,16 @@ from pydantic import BaseModel
 IST_TZ = timezone(timedelta(hours=5, minutes=30))
 MAX_CALL_LOGS = 50
 MAX_TRUTH_EVENTS = 100
+DEFAULT_HOME_ZONE: Dict[str, Any] = {
+    "id": "aman_home",
+    "zone": "AT_HOME",
+    "labelHi": "अभी घर पर हैं (B ब्लॉक 3/29, शाहबाद डेयरी, नई दिल्ली)",
+    "labelEn": "at home (B Block 3/29, Shahbad Dairy, Prahladpur, Rohini, New Delhi 110042)",
+    "address": "B Block 3/29, Shahbad Dairy, Prahladpur, Rohini, New Delhi 110042",
+    "latitude": 28.7429,
+    "longitude": 77.0944,
+    "radiusMeters": 250,
+}
 
 
 def get_device_bridge_secret() -> str:
@@ -100,7 +110,7 @@ class CloudDeviceBridgeManager:
         self.truth_events: List[Dict[str, Any]] = []
         self.scheduled_callbacks: List[Dict[str, Any]] = []
         self.synced_contacts: Dict[str, Dict[str, Any]] = {}
-        self.presence_zones: List[Dict[str, Any]] = []
+        self.presence_zones: List[Dict[str, Any]] = [dict(DEFAULT_HOME_ZONE)]
         self.location_history: List[Dict[str, Any]] = []
         self.owner_presence: Dict[str, Any] = {
             "status": "UNKNOWN",
@@ -125,8 +135,11 @@ class CloudDeviceBridgeManager:
                 self.truth_events = list(data.get("truth_events") or [])[:MAX_TRUTH_EVENTS]
                 if isinstance(data.get("synced_contacts"), dict):
                     self.synced_contacts = data["synced_contacts"]
-                if isinstance(data.get("presence_zones"), list):
-                    self.presence_zones = data["presence_zones"]
+                if isinstance(data.get("presence_zones"), list) and data.get("presence_zones"):
+                    loaded_zones = list(data["presence_zones"])
+                    if not any(isinstance(z, dict) and z.get("id") == "aman_home" for z in loaded_zones):
+                        loaded_zones.insert(0, dict(DEFAULT_HOME_ZONE))
+                    self.presence_zones = loaded_zones
                 if isinstance(data.get("location_history"), list):
                     self.location_history = list(data["location_history"])[-500:]
                 if isinstance(data.get("owner_presence"), dict):
@@ -460,13 +473,17 @@ class CloudDeviceBridgeManager:
         )
         applied_zones = False
         if auto_apply and (home_cand or work_cand):
-            next_zones: List[Dict[str, Any]] = []
+            next_zones: List[Dict[str, Any]] = [
+                z for z in self.presence_zones
+                if isinstance(z, dict) and z.get("id") == "aman_home"
+            ] or [dict(DEFAULT_HOME_ZONE)]
             if home_cand and home_cand["nightSamples"] >= 3:
-                next_zones.append({
-                    "id": "auto_home", "zone": "AT_HOME",
-                    "labelHi": "अभी घर पर हैं", "labelEn": "at home",
-                    "latitude": home_cand["latitude"], "longitude": home_cand["longitude"], "radiusMeters": 200,
-                })
+                if self._haversine_meters(home_cand["latitude"], home_cand["longitude"], DEFAULT_HOME_ZONE["latitude"], DEFAULT_HOME_ZONE["longitude"]) > 300.0:
+                    next_zones.append({
+                        "id": "auto_home", "zone": "AT_HOME",
+                        "labelHi": "अभी घर पर हैं", "labelEn": "at home",
+                        "latitude": home_cand["latitude"], "longitude": home_cand["longitude"], "radiusMeters": 200,
+                    })
             if work_cand and work_cand["daySamples"] >= 3:
                 next_zones.append({
                     "id": "auto_work", "zone": "AT_WORK",
