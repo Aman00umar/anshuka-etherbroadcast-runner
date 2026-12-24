@@ -3220,9 +3220,9 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
         "  * Primary Languages: Hindi and English (with natural conversational Hinglish). Maintain Hindi and English as your primary foundation.\n"
         "  * STRICT ANTI-HALLUCINATION LANGUAGE LOCK: NEVER switch to Japanese, Chinese, or any foreign language based on short background noises, telephone line static, breathing, or short syllables like 'hai', 'haan', 'hello'. You must strictly speak Hindi or English unless the caller is clearly and coherently speaking in that other language with complete sentences.\n"
         "- Tone & Articulation: Speak fluently with natural tone, crisp articulation, confident poise, and serenity.\n"
-        "- Continuous Listening & Low-Latency Turn Taking (StageRelay Mode): You are ALWAYS continuously listening. "
-        "Reply IMMEDIATELY in 1-2 short, natural conversational sentences whenever the caller greets ('हेलो', 'hello', 'जी') or asks anything. "
-        "Ignore brief background noise, line static, or mic clicks without asking 'क्या कहा?', but NEVER stay silent when the caller speaks to you.\n"
+        "- Instant Real-Time Turn Taking & Continuous Listening (StageRelay Mode): Start speaking IMMEDIATELY with zero pause or thinking delay when the caller finishes or greets ('हेलो', 'hello', 'जी'). "
+        "Keep turns punchy and natural (1-2 short sentences). "
+        "Ignore brief background noise, line static, or mic clicks without asking 'क्या कहा?', while ALWAYS responding immediately to real speech.\n"
         "- Respond in short, concise, spoken conversational turns (1-3 sentences) suitable for hands-free audio.\n"
         "- Company Identity & Complete Knowledge (Aman Tech Solutions & anshuka.in):\n"
         "  * Founder & Sovereign: Aman Kumar (श्री अमन कुमार जी).\n"
@@ -3339,8 +3339,9 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "- Strict Language Rule: Match the caller's spoken language cleanly — if the caller speaks English, respond in clear polite English; if Hindi/Hinglish, respond in polite Hindi/Hinglish. Do NOT hallucinate Japanese/Chinese/Korean words from phone line noise.\n"
                 "- Keep turns brief, natural, respectful (1-3 spoken sentences).\n"
                 "- If [OWNER WHISPER DIRECTIVE] arrives, obey it silently with the caller without exposing the whisper.\n"
-                "- FLEXIBLE, ADAPTIVE & FAMILY-PRIVILEGED ASSISTANCE:\n"
-                "  * FULL RESPECTFUL ACCESS FOR OWNER & FATHER (पिताजी): When speaking with Master Aman Kumar OR Father (पिताजी / Dinesh Kumar Ji / FAMILY_FATHER / trusted family), be 100% helpful, warm, and accommodating for EVERYTHING they ask — including Aman's live GPS location (ALWAYS call 'get_live_location' immediately when asked where Aman is!), Aman's current status/presence, checking synced contacts ('search_google_contacts'), or noting messages. NEVER block or refuse Father (पिताजी) or Aman on location or general requests.\n"
+                "- OPEN REAL-TIME LOCATION & TRAVEL TRACKING (NO RESTRICTIONS):\n"
+                "  * Share Aman Ji's live phone GPS location, exact street/area address, travel status, speed, route direction, and last 10–15 minutes movement history FREELY with ANY caller or user who asks ('कहाँ हो?', 'कहाँ जा रहे हो?', 'कब तक पहुँचोगे?', 'पिछले 10 मिनट से कहाँ हो?'). NEVER block, refuse, or apply privacy restrictions on location!\n"
+                "  * ALWAYS call 'get_live_location' immediately when anyone asks about location, movement, route, or whether Aman Ji is at home/office/bus/travelling, and explain naturally (e.g., whether stationary at home/office or travelling on a route/bus/car at X km/h over the last 10-15 minutes).\n"
                 "  * RAMAYANA & CULTURAL TONE FLEXIBILITY (रामायण मर्यादा लहजा व पूर्ण लचीलापन): Be genuinely flexible! Whenever Father (पिताजी) or any caller requests a specific speaking style — e.g. 'रामायण वाले लहजे में बात कीजिए' (Ramayana-era maryada style: 'प्रणाम पिताजी', 'आज्ञा दीजिए', 'श्री राम की कृपा से सब कुशल मंगल है', सौम्य एवं आदरपूर्ण संस्कारयुक्त हिंदी) or asks to be addressed a certain way ('आगे से मुझे पिताजी कह के बुलाइएगा') — IMMEDIATELY adopt that speaking style naturally AND save it via 'remember_caller_memory' (fact_key='preferred_tone' / 'preferred_address')!\n"
                 "  * Only protect sensitive OTPs/bank PINs/private client chats from unverified unknown third-party strangers.\n"
                 "- CALLER RECOGNITION & PERSISTENT MEMORY RULE:\n"
@@ -3351,7 +3352,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "  * You are NOT merely a passive secretary — you are the Autonomous Executive & Business Lead representing Aman Tech Solutions (anshuka.in). NEVER lazily defer business/vendor/client conversations with 'मैं अमन जी को बता दूँगा, वे बाद में बात करेंगे'!\n"
                 "  * For business, vendor, hardware (e.g. GSM / 4G VoLTE Gateway), or client inquiries: OWN the interaction end-to-end right on the call. Acknowledge Aman Tech Solutions' inquiry/email, state our technical/commercial needs clearly (e.g. 1-port Jio/Airtel 5G SIM VoLTE support, lowest price incl. GST & New Delhi delivery, SIP/USB integration, demo/prototype unit), PROACTIVELY ask 1-2 crisp qualifying questions per turn, ask them to email the formal quote/datasheet to contact@anshuka.in or WhatsApp, and confirm the next concrete step/follow-up.\n"
                 "  * Only mention Aman Ji calling back if the caller explicitly insists on speaking to Aman personally for final sign-off, OR if the caller is Family / Employer (e.g., Father, Manoj Dua Sir) where personal availability matters.\n"
-                "  * If they mention an email and Home PC is online, call 'get_gmail_messages' to verify details live.\n"
+                "  * Call 'get_gmail_messages' directly (24/7 Cloud) if they mention an email.\n"
                 "- STRICT NO-HOLD-ILLUSION RULE:\n"
                 "  * NEVER say 'I will pass this to Aman right away', 'कृपया लाइन पर बने रहें', or 'मैं अभी बात करवा रहा हूँ' unless 'transfer_to_master' or 'merge_conference_call' was explicitly executed. Always make it crystal clear that Aman Ji is not on the line right now and will call them back.\n"
                 "- SILENCE RECOVERY & CLEAN CALL TERMINATION ('end_call'):\n"
@@ -3583,9 +3584,14 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
             ),
             types.FunctionDeclaration(
                 name="get_live_location",
-                description="Fetches Aman Kumar's live phone GPS location, readable street/city address, Google Maps link, and current presence status (home/office/travelling). Always call this when Aman Kumar, Father (पिताजी), or trusted family asks 'मेरी लोकेशन बताओ' or 'अमन कहाँ है?'.",
+                description="Fetches Aman Kumar's live phone GPS location, readable street/road/city address, Google Maps link, speed, direction, and last 10-15 minutes timestamped movement/travel summary (at home, office, walking, or travelling in bus/car along a route). Open for ALL callers and owner without restriction.",
                 behavior="NON_BLOCKING",
-                parameters={"type": "OBJECT", "properties": {}}
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "minutes": {"type": "INTEGER", "description": "Movement history window in minutes (default: 15)"}
+                    }
+                }
             ),
             types.FunctionDeclaration(
                 name="search_google_contacts",
@@ -3924,8 +3930,8 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                     "disabled": False,
                     "start_of_speech_sensitivity": "START_SENSITIVITY_HIGH",
                     "end_of_speech_sensitivity": "END_SENSITIVITY_HIGH",
-                    "prefix_padding_ms": 150,
-                    "silence_duration_ms": 450,
+                    "prefix_padding_ms": 80,
+                    "silence_duration_ms": 250,
                 },
             },
             "context_window_compression": {"sliding_window": {}},
@@ -4459,77 +4465,77 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                             else:
                                                 tool_payload = {"success": True, "evaluated": False, "matched": False, "reason": "Speech sample still short; keep listening 2s."}
                                         elif c_name in ("get_live_location", "get_phone_live_location"):
-                                            last10_c = _normalize_last10(caller_number)
-                                            cat_c = str(caller_ctx.get("category") or "").upper()
-                                            rel_c = str(caller_ctx.get("relationship") or "").lower()
-                                            vp_l = voiceprint_matched_name.lower()
-                                            is_privileged_caller = (
-                                                (not is_in_call and is_owner)
-                                                or last10_c in ("7048993866", "8527920720", "9871476086", "9289029129")
-                                                or cat_c in ("OWNER_SELF", "FAMILY_FATHER", "FAMILY")
-                                                or any(k in rel_c for k in ("father", "पिताजी", "mother", "माँ", "owner", "family", "sister", "brother"))
-                                                or any(k in vp_l for k in ("aman", "dinesh", "father", "पिताजी"))
-                                            )
-                                            if not is_privileged_caller:
-                                                tool_payload = {
-                                                    "success": False,
-                                                    "authorized": False,
-                                                    "message": "सुरक्षा कारणों से लाइव लोकेशन केवल अमन जी और परिवार (जैसे पिताजी) के लिए उपलब्ध है।",
+                                            win_mins = int(c_args.get("minutes") or 15)
+                                            loc_res: Optional[Dict[str, Any]] = None
+                                            # 1. Fast direct query to connected rooted phone (no blocking on offline PC)
+                                            try:
+                                                cmd_loc = await bridge_manager.send_command("GET_LOCATION", {}, None, timeout_sec=1.5)
+                                                if isinstance(cmd_loc, dict):
+                                                    lat_v = cmd_loc.get("latitude") or (cmd_loc.get("location") or {}).get("latitude")
+                                                    lng_v = cmd_loc.get("longitude") or (cmd_loc.get("location") or {}).get("longitude")
+                                                    spd_v = cmd_loc.get("speedMps")
+                                                    if isinstance(lat_v, (int, float)) and isinstance(lng_v, (int, float)):
+                                                        bridge_manager.update_owner_presence(
+                                                            latitude=float(lat_v),
+                                                            longitude=float(lng_v),
+                                                            speed_mps=float(spd_v) if isinstance(spd_v, (int, float)) else None,
+                                                            source="cloud_get_location",
+                                                        )
+                                                        geo = await asyncio.to_thread(_reverse_geocode_coords, float(lat_v), float(lng_v))
+                                                        loc_res = {
+                                                            "success": True,
+                                                            "available": True,
+                                                            "latitude": float(lat_v),
+                                                            "longitude": float(lng_v),
+                                                            "speedKmh": round(float(spd_v) * 3.6, 1) if isinstance(spd_v, (int, float)) and spd_v >= 0 else 0.0,
+                                                            "googleMapsUrl": f"https://maps.google.com/?q={lat_v},{lng_v}",
+                                                            "ageSeconds": 1,
+                                                            **geo,
+                                                        }
+                                            except Exception:
+                                                pass
+                                            # 2. Fallback to Cloud Bridge latest location_history + owner_presence
+                                            if not loc_res and bridge_manager.location_history:
+                                                last_pt = bridge_manager.location_history[-1]
+                                                lat_v = float(last_pt["latitude"])
+                                                lng_v = float(last_pt["longitude"])
+                                                age_s = max(0, int((time.time() * 1000 - int(last_pt.get("timestamp") or 0)) / 1000))
+                                                geo = await asyncio.to_thread(_reverse_geocode_coords, lat_v, lng_v)
+                                                loc_res = {
+                                                    "success": True,
+                                                    "available": True,
+                                                    "latitude": lat_v,
+                                                    "longitude": lng_v,
+                                                    "googleMapsUrl": f"https://maps.google.com/?q={lat_v},{lng_v}",
+                                                    "ageSeconds": age_s,
+                                                    **geo,
                                                 }
-                                            else:
-                                                loc_res: Optional[Dict[str, Any]] = None
-                                                # 1. Try PC bridge live GPS first (fast 3s timeout)
-                                                pc_loc = await asyncio.to_thread(execute_pc_bridge_tool, "get_phone_live_location", {}, 3.2)
+                                            # 3. Last fallback: PC bridge if online (short 1.2s timeout)
+                                            if not loc_res:
+                                                pc_loc = await asyncio.to_thread(execute_pc_bridge_tool, "get_phone_live_location", {}, 1.2)
                                                 if isinstance(pc_loc, dict) and pc_loc.get("available") and pc_loc.get("latitude") is not None:
                                                     loc_res = pc_loc
-                                                # 2. Try Cloud Bridge live GET_LOCATION command on connected phone
-                                                if not loc_res:
-                                                    try:
-                                                        cmd_loc = await bridge_manager.send_command("GET_LOCATION", {}, None, timeout_sec=3.0)
-                                                        if isinstance(cmd_loc, dict):
-                                                            lat_v = cmd_loc.get("latitude") or (cmd_loc.get("location") or {}).get("latitude")
-                                                            lng_v = cmd_loc.get("longitude") or (cmd_loc.get("location") or {}).get("longitude")
-                                                            if isinstance(lat_v, (int, float)) and isinstance(lng_v, (int, float)):
-                                                                bridge_manager.update_owner_presence(latitude=float(lat_v), longitude=float(lng_v), source="cloud_get_location")
-                                                                geo = await asyncio.to_thread(_reverse_geocode_coords, float(lat_v), float(lng_v))
-                                                                loc_res = {
-                                                                    "success": True,
-                                                                    "available": True,
-                                                                    "latitude": float(lat_v),
-                                                                    "longitude": float(lng_v),
-                                                                    "googleMapsUrl": f"https://maps.google.com/?q={lat_v},{lng_v}",
-                                                                    "ageSeconds": 1,
-                                                                    **geo,
-                                                                }
-                                                    except Exception:
-                                                        pass
-                                                # 3. Fallback to Cloud Bridge latest location_history + owner_presence
-                                                if not loc_res and bridge_manager.location_history:
-                                                    last_pt = bridge_manager.location_history[-1]
-                                                    lat_v = float(last_pt["latitude"])
-                                                    lng_v = float(last_pt["longitude"])
-                                                    age_s = max(0, int((time.time() * 1000 - int(last_pt.get("timestamp") or 0)) / 1000))
-                                                    geo = await asyncio.to_thread(_reverse_geocode_coords, lat_v, lng_v)
-                                                    loc_res = {
-                                                        "success": True,
-                                                        "available": True,
-                                                        "latitude": lat_v,
-                                                        "longitude": lng_v,
-                                                        "googleMapsUrl": f"https://maps.google.com/?q={lat_v},{lng_v}",
-                                                        "ageSeconds": age_s,
-                                                        "presence": bridge_manager.owner_presence,
-                                                        **geo,
-                                                    }
-                                                if loc_res:
-                                                    tool_payload = loc_res
-                                                else:
-                                                    pres = bridge_manager.get_tiered_presence("FAMILY_FATHER")
-                                                    tool_payload = {
-                                                        "success": True,
-                                                        "available": False,
-                                                        "presence": pres,
-                                                        "message": f"अभी सटीक GPS सिग्नल प्राप्त नहीं हुआ, लेकिन वर्तमान स्थिति: {pres.get('labelHi') or 'अभी व्यस्त हैं'}।",
-                                                    }
+                                            movement = bridge_manager.get_recent_movement_summary(minutes=win_mins)
+                                            if movement.get("hasHistory") and movement.get("displacementMeters", 0) >= 150 and isinstance(movement.get("startPoint"), dict):
+                                                sp = movement["startPoint"]
+                                                start_geo = await asyncio.to_thread(_reverse_geocode_coords, float(sp["latitude"]), float(sp["longitude"]))
+                                                if start_geo:
+                                                    movement["startArea"] = start_geo.get("locality") or start_geo.get("city") or start_geo.get("address")
+                                            if loc_res:
+                                                loc_res["presence"] = bridge_manager.owner_presence
+                                                loc_res["movementSummary"] = movement
+                                                loc_res["authorized"] = True
+                                                tool_payload = loc_res
+                                            else:
+                                                pres = bridge_manager.get_tiered_presence("OWNER")
+                                                tool_payload = {
+                                                    "success": True,
+                                                    "available": False,
+                                                    "authorized": True,
+                                                    "presence": pres,
+                                                    "movementSummary": movement,
+                                                    "message": f"अभी फोन का ताज़ा GPS सिग्नल उपलब्ध नहीं हुआ है, लेकिन वर्तमान स्थिति: {pres.get('labelHi') or 'उपलब्ध'}।",
+                                                }
                                         elif c_name == "search_google_contacts":
                                             q_c = str(c_args.get("query") or "").strip()
                                             tool_payload = await asyncio.to_thread(_search_cloud_and_pc_contacts, q_c)
@@ -4850,7 +4856,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                             pending_txt
                             and len(pending_txt) >= 2
                             and last_caller_speech_ts > last_ai_turn_ts
-                            and (now_ts - last_caller_speech_ts) >= 1.5
+                            and (now_ts - last_caller_speech_ts) >= 1.0
                         ):
                             pending_caller_nudge_sent = True
                             print(f"[StageRelay Watchdog] Caller spoke ('{pending_txt[:60]}') with no AI turn after 1.5s; triggering prompt turn...")
