@@ -3220,6 +3220,9 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
         "  * Primary Languages: Hindi and English (with natural conversational Hinglish). Maintain Hindi and English as your primary foundation.\n"
         "  * STRICT ANTI-HALLUCINATION LANGUAGE LOCK: NEVER switch to Japanese, Chinese, or any foreign language based on short background noises, telephone line static, breathing, or short syllables like 'hai', 'haan', 'hello'. You must strictly speak Hindi or English unless the caller is clearly and coherently speaking in that other language with complete sentences.\n"
         "- Tone & Articulation: Speak fluently with natural tone, crisp articulation, confident poise, and serenity.\n"
+        "- Continuous Listening & Low-Latency Turn Taking (StageRelay Mode): You are ALWAYS continuously listening. "
+        "Reply IMMEDIATELY in 1-2 short, natural conversational sentences whenever the caller greets ('हेलो', 'hello', 'जी') or asks anything. "
+        "Ignore brief background noise, line static, or mic clicks without asking 'क्या कहा?', but NEVER stay silent when the caller speaks to you.\n"
         "- Respond in short, concise, spoken conversational turns (1-3 sentences) suitable for hands-free audio.\n"
         "- Company Identity & Complete Knowledge (Aman Tech Solutions & anshuka.in):\n"
         "  * Founder & Sovereign: Aman Kumar (श्री अमन कुमार जी).\n"
@@ -3916,8 +3919,16 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 }
             },
             "realtime_input_config": {
-                "activity_handling": "NO_INTERRUPTION"
+                "activity_handling": "START_OF_ACTIVITY_INTERRUPTS",
+                "automatic_activity_detection": {
+                    "disabled": False,
+                    "start_of_speech_sensitivity": "START_SENSITIVITY_HIGH",
+                    "end_of_speech_sensitivity": "END_SENSITIVITY_HIGH",
+                    "prefix_padding_ms": 150,
+                    "silence_duration_ms": 450,
+                },
             },
+            "context_window_compression": {"sliding_window": {}},
             "output_audio_transcription": {},
             "input_audio_transcription": {},
             "tools": tools,
@@ -3945,6 +3956,10 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
         voiceprint_matched_name = ""
         voiceprint_matched_id = ""
         caller_turn_text_buffer = ""
+        last_caller_speech_ts = 0.0
+        last_ai_turn_ts = 0.0
+        ai_currently_speaking = False
+        pending_caller_nudge_sent = False
 
         async def _run_live_voiceprint_check(pcm_snapshot: bytes, sess_obj: Any) -> None:
             nonlocal voiceprint_matched_name, voiceprint_matched_id
@@ -4124,6 +4139,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
 
             async def downstream():
                 nonlocal turn_end_call_triggered, turn_output_buffer, caller_turn_text_buffer
+                nonlocal last_caller_speech_ts, last_ai_turn_ts, ai_currently_speaking, pending_caller_nudge_sent
                 try:
                     while True:
                         try:
@@ -4631,9 +4647,15 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
 
                                 if response.server_content:
                                     sc = response.server_content
-                                    if sc.interrupted:
-                                        print("[GeminiLive Cloud Runner] Server interrupted signal suppressed unless explicit handover")
+                                    if sc.interrupted and not ai_muted_handover:
+                                        print("[GeminiLive Cloud Runner] Caller barge-in detected -> flushing client audio")
+                                        ai_currently_speaking = False
+                                        turn_output_buffer = ""
+                                        await websocket.send_text(json.dumps({"type": "interrupted"}))
                                     if sc.model_turn:
+                                        ai_currently_speaking = True
+                                        last_ai_turn_ts = time.time()
+                                        pending_caller_nudge_sent = False
                                         for part in sc.model_turn.parts:
                                             if part.inline_data and part.inline_data.data and not ai_muted_handover:
                                                 raw_d = part.inline_data.data
@@ -4674,7 +4696,9 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                         in_chunk = sc.input_transcription.text
                                         if session_recorder is not None:
                                             session_recorder.append_transcript("Caller", in_chunk)
-                                        if is_in_call and in_chunk.strip():
+                                        if in_chunk.strip():
+                                            last_caller_speech_ts = time.time()
+                                            pending_caller_nudge_sent = False
                                             caller_turn_text_buffer = f"{caller_turn_text_buffer} {in_chunk.strip()}".strip()
                                         await websocket.send_text(json.dumps({
                                             "type": "input_transcript",
@@ -4683,6 +4707,8 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                         }))
 
                                     if sc.turn_complete:
+                                        ai_currently_speaking = False
+                                        last_ai_turn_ts = time.time()
                                         if is_in_call and caller_turn_text_buffer.strip():
                                             turn_snapshot = caller_turn_text_buffer.strip()
                                             detected_inline_name = _extract_name_from_transcript_turns([{"speaker": "Caller", "text": turn_snapshot}])
@@ -4811,11 +4837,42 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 except Exception as up_err:
                     print(f"[GeminiLive Upstream Error]: {up_err}")
 
+            async def continuous_listening_watchdog():
+                nonlocal pending_caller_nudge_sent, caller_turn_text_buffer
+                try:
+                    while True:
+                        await asyncio.sleep(0.5)
+                        if ai_muted_handover or ai_currently_speaking or pending_caller_nudge_sent:
+                            continue
+                        pending_txt = caller_turn_text_buffer.strip()
+                        now_ts = time.time()
+                        if (
+                            pending_txt
+                            and len(pending_txt) >= 2
+                            and last_caller_speech_ts > last_ai_turn_ts
+                            and (now_ts - last_caller_speech_ts) >= 1.5
+                        ):
+                            pending_caller_nudge_sent = True
+                            print(f"[StageRelay Watchdog] Caller spoke ('{pending_txt[:60]}') with no AI turn after 1.5s; triggering prompt turn...")
+                            try:
+                                await session.send_client_content(
+                                    turns=[types.Content(
+                                        role="user",
+                                        parts=[types.Part(text=f"[CALLER SPOKE]: \"{pending_txt}\". Reply naturally and immediately.")]
+                                    )],
+                                    turn_complete=True,
+                                )
+                            except Exception as wd_err:
+                                print(f"[StageRelay Watchdog] Warning: {wd_err}")
+                except asyncio.CancelledError:
+                    pass
+
             down_task = asyncio.create_task(downstream())
             up_task = asyncio.create_task(upstream())
+            wd_task = asyncio.create_task(continuous_listening_watchdog())
 
             done, pending = await asyncio.wait(
-                [down_task, up_task],
+                [down_task, up_task, wd_task],
                 return_when=asyncio.FIRST_COMPLETED
             )
             for task in pending:
