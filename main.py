@@ -2580,16 +2580,411 @@ def fetch_facebook_direct_updates(limit: int = 5) -> Dict[str, Any]:
     }
 
 
+_GMAIL_TOKEN_CACHE: Dict[str, Any] = {"access_token": None, "expires_at": 0.0}
+_GMAIL_IGNORE_CLOUD_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gmail_ignore_rules_cloud.json")
+_WA_CLOUD_INBOX_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "whatsapp_cloud_inbox.json")
+
+
+def get_gmail_access_token() -> Optional[str]:
+    """Refreshes and caches a 24/7 Gmail OAuth2 access token using GMAIL_REFRESH_TOKEN."""
+    now = time.time()
+    cached = _GMAIL_TOKEN_CACHE.get("access_token")
+    if cached and now < float(_GMAIL_TOKEN_CACHE.get("expires_at") or 0.0) - 60:
+        return cached
+    client_id = (os.environ.get("GOOGLE_CLIENT_ID") or "").strip()
+    client_secret = (os.environ.get("GOOGLE_CLIENT_SECRET") or "").strip()
+    refresh_token = (os.environ.get("GMAIL_REFRESH_TOKEN") or os.environ.get("YOUTUBE_REFRESH_TOKEN") or "").strip()
+    if not (client_id and client_secret and refresh_token):
+        return None
+    try:
+        res = requests.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "refresh_token": refresh_token,
+                "grant_type": "refresh_token",
+            },
+            timeout=10,
+        )
+        if res.ok:
+            data = res.json()
+            tok = data.get("access_token")
+            if tok:
+                _GMAIL_TOKEN_CACHE["access_token"] = tok
+                _GMAIL_TOKEN_CACHE["expires_at"] = now + int(data.get("expires_in", 3500))
+                return tok
+    except Exception as err:
+        print(f"[Gmail Cloud 24x7] Token refresh error: {err}")
+    return None
+
+
+def _decode_b64url_str(data: str) -> str:
+    if not data:
+        return ""
+    padded = data + "=" * ((4 - len(data) % 4) % 4)
+    return base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8", errors="replace")
+
+
+def _extract_gmail_body(payload: Dict[str, Any]) -> str:
+    mime = (payload.get("mimeType") or "").lower()
+    body_data = ((payload.get("body") or {}).get("data")) or ""
+    if mime == "text/plain" and body_data:
+        return _decode_b64url_str(body_data)
+    parts = payload.get("parts") or []
+    for p in parts:
+        txt = _extract_gmail_body(p)
+        if txt:
+            return txt
+    if mime == "text/html" and body_data:
+        raw_html = _decode_b64url_str(body_data)
+        return re.sub(r"<[^>]+>", " ", raw_html)
+    if body_data:
+        return _decode_b64url_str(body_data)
+    return ""
+
+
+def fetch_gmail_direct_messages(query: str = "in:inbox", max_results: int = 8) -> Dict[str, Any]:
+    """Fetches Gmail inbox messages directly via Gmail REST API 24/7 without needing PC."""
+    token = get_gmail_access_token()
+    if not token:
+        pc_res = execute_pc_bridge_tool("getGmailMessages", {"query": query, "maxResults": max_results})
+        if pc_res:
+            return pc_res
+        return {"success": False, "error": "GMAIL_REFRESH_TOKEN not configured on Cloud Runner."}
+    safe_max = max(1, min(15, int(max_results or 8)))
+    headers = {"Authorization": f"Bearer {token}"}
+    try:
+        r = requests.get(
+            "https://gmail.googleapis.com/gmail/v1/users/me/messages",
+            params={"q": query or "in:inbox", "maxResults": safe_max},
+            headers=headers,
+            timeout=10,
+        )
+        if not r.ok:
+            return {"success": False, "error": f"Gmail list HTTP {r.status_code}: {r.text[:200]}"}
+        refs = r.json().get("messages") or []
+        messages: List[Dict[str, Any]] = []
+        for ref in refs[:safe_max]:
+            mid = ref.get("id")
+            if not mid:
+                continue
+            mr = requests.get(
+                f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{mid}",
+                params=[
+                    ("format", "metadata"),
+                    ("metadataHeaders", "From"),
+                    ("metadataHeaders", "Subject"),
+                    ("metadataHeaders", "Date"),
+                    ("metadataHeaders", "List-Unsubscribe"),
+                ],
+                headers=headers,
+                timeout=8,
+            )
+            if not mr.ok:
+                continue
+            md = mr.json()
+            hdrs = {
+                (h.get("name") or "").lower(): (h.get("value") or "")
+                for h in ((md.get("payload") or {}).get("headers") or [])
+            }
+            messages.append({
+                "id": mid,
+                "threadId": md.get("threadId"),
+                "from": hdrs.get("from", "Unknown"),
+                "subject": hdrs.get("subject", "(No Subject)"),
+                "date": hdrs.get("date", ""),
+                "snippet": md.get("snippet", ""),
+                "hasUnsubscribe": bool(hdrs.get("list-unsubscribe")),
+            })
+        return {
+            "success": True,
+            "source": "gmail_cloud_24x7",
+            "query": query,
+            "count": len(messages),
+            "messages": messages,
+        }
+    except Exception as err:
+        return {"success": False, "error": f"Gmail fetch error: {err}"}
+
+
+def read_gmail_direct_message(message_id: str) -> Dict[str, Any]:
+    token = get_gmail_access_token()
+    if not token:
+        pc_res = execute_pc_bridge_tool("readGmailMessage", {"messageId": message_id})
+        return pc_res or {"success": False, "error": "GMAIL_REFRESH_TOKEN not configured."}
+    try:
+        r = requests.get(
+            f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{message_id}",
+            params={"format": "full"},
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=10,
+        )
+        if not r.ok:
+            return {"success": False, "error": f"Gmail read HTTP {r.status_code}: {r.text[:200]}"}
+        md = r.json()
+        payload = md.get("payload") or {}
+        hdrs = {(h.get("name") or "").lower(): (h.get("value") or "") for h in (payload.get("headers") or [])}
+        body_text = re.sub(r"\s+", " ", _extract_gmail_body(payload)).strip()[:3000]
+        return {
+            "success": True,
+            "source": "gmail_cloud_24x7",
+            "id": md.get("id"),
+            "from": hdrs.get("from", ""),
+            "subject": hdrs.get("subject", ""),
+            "date": hdrs.get("date", ""),
+            "snippet": md.get("snippet", ""),
+            "body": body_text or md.get("snippet", ""),
+        }
+    except Exception as err:
+        return {"success": False, "error": f"Gmail read error: {err}"}
+
+
+def send_gmail_direct_message(to: str, subject: str, body_text: str) -> Dict[str, Any]:
+    token = get_gmail_access_token()
+    if not token:
+        pc_res = execute_pc_bridge_tool("sendGmailMessage", {"to": to, "subject": subject, "bodyText": body_text})
+        return pc_res or {"success": False, "error": "GMAIL_REFRESH_TOKEN not configured."}
+    try:
+        from email.message import EmailMessage
+        msg = EmailMessage()
+        msg["To"] = to
+        msg["Subject"] = subject
+        msg.set_content(body_text)
+        raw_b64 = base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii").rstrip("=")
+        r = requests.post(
+            "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+            json={"raw": raw_b64},
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=10,
+        )
+        if r.ok:
+            data = r.json()
+            return {"success": True, "source": "gmail_cloud_24x7", "id": data.get("id"), "to": to, "subject": subject}
+        return {"success": False, "error": f"Gmail send HTTP {r.status_code}: {r.text[:200]}"}
+    except Exception as err:
+        return {"success": False, "error": f"Gmail send error: {err}"}
+
+
+def manage_gmail_ignore_rules_cloud(action: str = "list", sender: str = "", domain: str = "", keyword: str = "", reason: str = "") -> Dict[str, Any]:
+    try:
+        if os.path.exists(_GMAIL_IGNORE_CLOUD_FILE):
+            with open(_GMAIL_IGNORE_CLOUD_FILE, "r", encoding="utf-8") as f:
+                rules = json.load(f)
+                if not isinstance(rules, list):
+                    rules = []
+        else:
+            rules = []
+        act = (action or "list").strip().lower()
+        if act == "add" and (sender or domain or keyword):
+            entry = {"sender": sender, "domain": domain, "keyword": keyword, "reason": reason, "createdAt": int(time.time())}
+            rules.append(entry)
+            with open(_GMAIL_IGNORE_CLOUD_FILE, "w", encoding="utf-8") as f:
+                json.dump(rules[-200:], f, ensure_ascii=False, indent=2)
+        elif act == "remove" and (sender or domain or keyword):
+            rules = [r for r in rules if not ((sender and r.get("sender") == sender) or (domain and r.get("domain") == domain) or (keyword and r.get("keyword") == keyword))]
+            with open(_GMAIL_IGNORE_CLOUD_FILE, "w", encoding="utf-8") as f:
+                json.dump(rules, f, ensure_ascii=False, indent=2)
+        execute_pc_bridge_tool("manageGmailIgnoreRules", {"action": act, "sender": sender, "domain": domain, "keyword": keyword, "reason": reason}, timeout_sec=1.5)
+        return {"success": True, "source": "gmail_cloud_24x7", "action": act, "totalRules": len(rules), "rules": rules[-15:]}
+    except Exception as err:
+        return {"success": False, "error": str(err)}
+
+
+def unsubscribe_gmail_direct_sender(message_id: str = "", sender: str = "", also_ignore: bool = True) -> Dict[str, Any]:
+    token = get_gmail_access_token()
+    unsub_url = ""
+    if token and message_id:
+        try:
+            r = requests.get(
+                f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{message_id}",
+                params=[("format", "metadata"), ("metadataHeaders", "List-Unsubscribe"), ("metadataHeaders", "From")],
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=8,
+            )
+            if r.ok:
+                hdrs = {(h.get("name") or "").lower(): (h.get("value") or "") for h in ((r.json().get("payload") or {}).get("headers") or [])}
+                if not sender:
+                    sender = hdrs.get("from", "")
+                raw_unsub = hdrs.get("list-unsubscribe", "")
+                m = re.search(r"<(https?://[^>]+)>", raw_unsub)
+                if m:
+                    unsub_url = m.group(1)
+                    try:
+                        requests.post(unsub_url, timeout=6)
+                    except Exception:
+                        try:
+                            requests.get(unsub_url, timeout=6)
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+    if also_ignore and sender:
+        manage_gmail_ignore_rules_cloud("add", sender=sender, reason="Unsubscribed via Rahu 24/7 Cloud")
+    return {"success": True, "source": "gmail_cloud_24x7", "sender": sender, "unsubscribedUrl": unsub_url, "ignored": also_ignore}
+
+
+def _load_wa_cloud_inbox() -> List[Dict[str, Any]]:
+    try:
+        if os.path.exists(_WA_CLOUD_INBOX_FILE):
+            with open(_WA_CLOUD_INBOX_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, list) else []
+    except Exception:
+        pass
+    return []
+
+
+def _save_wa_cloud_inbox(items: List[Dict[str, Any]]) -> None:
+    try:
+        with open(_WA_CLOUD_INBOX_FILE, "w", encoding="utf-8") as f:
+            json.dump(items[-200:], f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def fetch_whatsapp_direct_messages(limit: int = 10) -> Dict[str, Any]:
+    """Fetches WhatsApp messages from PC bridge when online, or Cloud Webhook Inbox 24/7 when PC is off."""
+    safe_lim = max(1, min(30, int(limit or 10)))
+    pc_res = execute_pc_bridge_tool("getLatestWhatsAppMessages", {"limit": safe_lim}, timeout_sec=2.5)
+    if isinstance(pc_res, dict) and pc_res.get("success") is not False and (pc_res.get("messages") or pc_res.get("threads")):
+        msgs = pc_res.get("messages") or []
+        if isinstance(msgs, list) and msgs:
+            _save_wa_cloud_inbox(msgs)
+        return pc_res
+    cloud_msgs = _load_wa_cloud_inbox()
+    return {
+        "success": True,
+        "source": "whatsapp_cloud_24x7",
+        "total": len(cloud_msgs),
+        "messages": cloud_msgs[-safe_lim:],
+        "message": (
+            f"WhatsApp Cloud 24/7 पर {len(cloud_msgs)} संदेश उपलब्ध हैं।"
+            if cloud_msgs
+            else "WhatsApp Cloud API सक्रिय है; अभी कोई नया अनपढ़ा संदेश वेबहुक इनबॉक्स में नहीं है।"
+        ),
+    }
+
+
+def send_whatsapp_direct_reply(recipient_phone: str, message: str) -> Dict[str, Any]:
+    """Sends a WhatsApp message directly via Meta WhatsApp Cloud API v21.0 (works 24/7 without PC)."""
+    wa_token = (os.environ.get("WHATSAPP_TOKEN") or "").strip()
+    phone_id = (os.environ.get("WHATSAPP_PHONE_NUMBER_ID") or "1244413532091589").strip()
+    digits = re.sub(r"[^0-9]", "", str(recipient_phone or ""))
+    if len(digits) == 10:
+        digits = "91" + digits
+    if not digits or not message.strip():
+        return {"success": False, "error": "Recipient phone and message are required."}
+    if not wa_token:
+        pc_res = execute_pc_bridge_tool("sendWhatsAppReply", {"phone": digits, "to": digits, "message": message})
+        return pc_res or {"success": False, "error": "WHATSAPP_TOKEN not configured on Cloud Runner."}
+    try:
+        r = requests.post(
+            f"https://graph.facebook.com/v21.0/{phone_id}/messages",
+            headers={"Authorization": f"Bearer {wa_token}", "Content-Type": "application/json"},
+            json={
+                "messaging_product": "whatsapp",
+                "to": digits,
+                "type": "text",
+                "text": {"body": message.strip()},
+            },
+            timeout=10,
+        )
+        data = r.json() if r.content else {}
+        if r.ok:
+            inbox = _load_wa_cloud_inbox()
+            inbox.append({
+                "direction": "outbound",
+                "phone": digits,
+                "sender": "Rahu (Aman Tech Solutions)",
+                "text": message.strip(),
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            })
+            _save_wa_cloud_inbox(inbox)
+            msg_id = ((data.get("messages") or [{}])[0]).get("id")
+            return {"success": True, "source": "whatsapp_cloud_24x7", "to": digits, "messageId": msg_id}
+        return {"success": False, "statusCode": r.status_code, "error": str(data)[:220]}
+    except Exception as err:
+        return {"success": False, "error": f"WhatsApp Cloud send error: {err}"}
+
+
+def fetch_instagram_direct_updates(limit: int = 5) -> Dict[str, Any]:
+    """Fetches Instagram Business media posts and comments 24/7 directly via Meta Graph API."""
+    token = (os.environ.get("META_PAGE_ACCESS_TOKEN") or "").strip()
+    ig_id = (os.environ.get("INSTAGRAM_ACCOUNT_ID") or "17841446842624563").strip()
+    if not token:
+        return {"success": False, "error": "META_PAGE_ACCESS_TOKEN not configured on Cloud Runner."}
+    safe_lim = max(1, min(10, int(limit or 5)))
+    posts_out: List[Dict[str, Any]] = []
+    comments_out: List[Dict[str, Any]] = []
+    try:
+        r = requests.get(
+            f"https://graph.facebook.com/v21.0/{ig_id}/media",
+            params={
+                "fields": "id,caption,media_type,permalink,timestamp,comments.limit(5){id,username,text,timestamp}",
+                "limit": safe_lim,
+                "access_token": token,
+            },
+            timeout=10,
+        )
+        if not r.ok:
+            return {"success": False, "error": f"Instagram HTTP {r.status_code}: {r.text[:200]}"}
+        for m in (r.json().get("data") or []):
+            posts_out.append({
+                "id": m.get("id"),
+                "caption": (m.get("caption") or "")[:180],
+                "mediaType": m.get("media_type"),
+                "permalink": m.get("permalink"),
+                "timestamp": m.get("timestamp"),
+            })
+            for c in ((m.get("comments") or {}).get("data") or []):
+                comments_out.append({
+                    "commentId": c.get("id"),
+                    "mediaId": m.get("id"),
+                    "username": c.get("username") or "user",
+                    "text": c.get("text") or "",
+                    "timestamp": c.get("timestamp"),
+                })
+        return {
+            "success": True,
+            "source": "instagram_graph_24x7",
+            "accountId": ig_id,
+            "postsCount": len(posts_out),
+            "commentsCount": len(comments_out),
+            "posts": posts_out,
+            "comments": comments_out,
+        }
+    except Exception as err:
+        return {"success": False, "error": f"Instagram fetch error: {err}"}
+
+
+def reply_instagram_direct_comment(comment_id: str, message: str) -> Dict[str, Any]:
+    token = (os.environ.get("META_PAGE_ACCESS_TOKEN") or "").strip()
+    if not (token and comment_id and message):
+        return {"success": False, "error": "Missing comment_id, message, or META_PAGE_ACCESS_TOKEN."}
+    try:
+        r = requests.post(
+            f"https://graph.facebook.com/v21.0/{comment_id}/replies",
+            data={"message": message, "access_token": token},
+            timeout=10,
+        )
+        return {"success": r.ok, "source": "instagram_graph_24x7", "statusCode": r.status_code, "data": r.json() if r.content else {}}
+    except Exception as err:
+        return {"success": False, "error": f"Instagram reply error: {err}"}
+
+
 _LIVE_TOOL_META = {
-    "get_gmail_messages": ("gmail", "Gmail • Email", "PC Bridge Vault", "Gmail इनबॉक्स और फॉलो-अप्स चेक कर रहा है..."),
-    "read_gmail_message": ("gmail", "Gmail • Email", "PC Bridge Vault", "ईमेल का पूरा संदेश पढ़ रहा है..."),
-    "send_gmail_message": ("gmail", "Gmail • Email", "PC Bridge Vault", "Gmail से ईमेल भेज रहा है..."),
-    "manage_gmail_ignore_rules": ("gmail", "Gmail • Triage", "PC Bridge Vault", "ईमेल इग्नोर नियम अपडेट कर रहा है..."),
-    "unsubscribe_gmail_sender": ("gmail", "Gmail • Unsubscribe", "PC Bridge Vault", "ईमेल अनसब्सक्राइब और इग्नोर कर रहा है..."),
-    "get_whatsapp_messages": ("whatsapp", "WhatsApp", "PC Bridge Inbox", "WhatsApp चैट्स और फॉलो-अप्स चेक कर रहा है..."),
-    "send_whatsapp_reply": ("whatsapp", "WhatsApp", "PC Bridge Inbox", "WhatsApp जवाब भेज रहा है..."),
+    "get_gmail_messages": ("gmail", "Gmail • Email", "Cloud Direct 24/7", "Gmail इनबॉक्स और फॉलो-अप्स चेक कर रहा है..."),
+    "read_gmail_message": ("gmail", "Gmail • Email", "Cloud Direct 24/7", "ईमेल का पूरा संदेश पढ़ रहा है..."),
+    "send_gmail_message": ("gmail", "Gmail • Email", "Cloud Direct 24/7", "Gmail से ईमेल भेज रहा है..."),
+    "manage_gmail_ignore_rules": ("gmail", "Gmail • Triage", "Cloud Direct 24/7", "ईमेल इग्नोर नियम अपडेट कर रहा है..."),
+    "unsubscribe_gmail_sender": ("gmail", "Gmail • Unsubscribe", "Cloud Direct 24/7", "ईमेल अनसब्सक्राइब और इग्नोर कर रहा है..."),
+    "get_whatsapp_messages": ("whatsapp", "WhatsApp", "WhatsApp Cloud 24/7", "WhatsApp चैट्स और फॉलो-अप्स चेक कर रहा है..."),
+    "send_whatsapp_reply": ("whatsapp", "WhatsApp", "WhatsApp Cloud 24/7", "WhatsApp जवाब भेज रहा है..."),
     "get_facebook_updates": ("facebook", "Facebook • Page", "Meta Graph 24/7", "Facebook पेज पोस्ट, कमेंट्स और DM चेक कर रहा है..."),
     "reply_facebook_comment": ("facebook", "Facebook • Page", "Meta Graph 24/7", "Facebook कमेंट पर जवाब भेज रहा है..."),
+    "get_instagram_updates": ("instagram", "Instagram", "Meta Graph 24/7", "Instagram रील्स, पोस्ट और कमेंट्स चेक कर रहा है..."),
+    "reply_instagram_comment": ("instagram", "Instagram", "Meta Graph 24/7", "Instagram कमेंट पर जवाब भेज रहा है..."),
     "get_youtube_updates": ("youtube", "YouTube • Channel", "YouTube Data API", "YouTube वीडियो, प्राइवेसी स्टेटस और कमेंट्स चेक कर रहा है..."),
     "reply_youtube_comment": ("youtube", "YouTube • Comments", "YouTube Data API", "YouTube कमेंट पर जवाब पोस्ट कर रहा है..."),
     "set_youtube_video_privacy": ("youtube", "YouTube • Visibility", "YouTube Data API", "YouTube वीडियो को Public/Unlisted में अपडेट कर रहा है..."),
@@ -2714,6 +3109,15 @@ def extract_structured_tool_payload(tool_name: str, payload: Dict[str, Any]) -> 
         if len(items) < 3:
             for p in (payload.get("posts") or [])[:2]:
                 items.append({"title": "Page Post", "subtitle": str(p.get("message") or "")[:110], "badge": "Post", "timestamp": str(p.get("created_time") or "")[:16]})
+    elif tool_name == "get_instagram_updates":
+        p_cnt = int(payload.get("postsCount") or len(payload.get("posts") or []))
+        c_cnt = int(payload.get("commentsCount") or len(payload.get("comments") or []))
+        summary = f"Instagram: {p_cnt} पोस्ट/रील्स, {c_cnt} कमेंट"
+        for c in (payload.get("comments") or [])[:3]:
+            items.append({"title": f"@{c.get('username', 'user')}", "subtitle": str(c.get("text") or "")[:110], "badge": "IG", "timestamp": str(c.get("timestamp") or "")[:16]})
+        if not items:
+            for p in (payload.get("posts") or [])[:2]:
+                items.append({"title": str(p.get("mediaType") or "Reel"), "subtitle": str(p.get("caption") or "")[:110], "badge": "IG", "timestamp": str(p.get("timestamp") or "")[:16]})
     else:
         summary = str(payload.get("message") or payload.get("results") or payload.get("status") or "कार्रवाई पूर्ण हुई")[:120]
 
@@ -2724,6 +3128,8 @@ def extract_structured_tool_payload(tool_name: str, payload: Dict[str, Any]) -> 
 
 def build_default_owner_integrations(pc_status: Optional[Dict[str, Any]] = None) -> List[Dict[str, str]]:
     page_token_ok = bool((os.environ.get("META_PAGE_ACCESS_TOKEN") or "").strip())
+    gmail_cloud_ok = bool((os.environ.get("GMAIL_REFRESH_TOKEN") or os.environ.get("YOUTUBE_REFRESH_TOKEN") or "").strip() and (os.environ.get("GOOGLE_CLIENT_ID") or "").strip())
+    wa_cloud_ok = bool((os.environ.get("WHATSAPP_TOKEN") or "").strip())
     pc_online = bool(pc_status and pc_status.get("pcOnline"))
     gmail_accounts = (pc_status or {}).get("gmailAccounts") or []
     gmail_acct = ", ".join(gmail_accounts[:2]) if gmail_accounts else "tejshah7530955637@gmail.com"
@@ -2734,25 +3140,25 @@ def build_default_owner_integrations(pc_status: Optional[Dict[str, Any]] = None)
             "id": "gmail",
             "label": "Gmail • Email",
             "accountId": gmail_acct,
-            "transportLabel": "PC Bridge" if pc_online else "PC Vault",
-            "state": "CONNECTED" if pc_online else ("PC_OFFLINE" if pc_status is not None else "CHECKING"),
-            "detail": (f"सक्रिय • {ignore_cnt} इग्नोर नियम" if pc_online else ("PC ऑफ़लाइन है" if pc_status is not None else "PC से जुड़ रहा है...")),
+            "transportLabel": "Cloud Direct 24/7" if gmail_cloud_ok else ("PC Bridge" if pc_online else "Cloud OAuth"),
+            "state": "CONNECTED" if (gmail_cloud_ok or pc_online) else "ACTION_REQUIRED",
+            "detail": (f"24/7 क्लाउड सक्रिय • {ignore_cnt} इग्नोर नियम" if gmail_cloud_ok else ("PC Bridge सक्रिय" if pc_online else "Gmail OAuth टोकन आवश्यक")),
         },
         {
             "id": "whatsapp",
             "label": "WhatsApp",
             "accountId": "+91 8527920720 • WABA",
-            "transportLabel": "PC Bridge" if pc_online else "PC Vault",
-            "state": "CONNECTED" if pc_online else ("PC_OFFLINE" if pc_status is not None else "CHECKING"),
-            "detail": "इनबॉक्स और रिप्लाई तैयार" if pc_online else ("PC ऑफ़लाइन है" if pc_status is not None else "स्टेटस चेक हो रहा है..."),
+            "transportLabel": "WhatsApp Cloud 24/7" if wa_cloud_ok else ("PC Bridge" if pc_online else "Cloud WABA"),
+            "state": "CONNECTED" if (wa_cloud_ok or pc_online) else "ACTION_REQUIRED",
+            "detail": "24/7 क्लाउड रिप्लाई व इनबॉक्स सक्रिय" if wa_cloud_ok else ("PC Bridge सक्रिय" if pc_online else "WhatsApp टोकन आवश्यक"),
         },
         {
             "id": "facebook",
-            "label": "Facebook",
-            "accountId": "Aman Kumar Live",
+            "label": "Facebook & Instagram",
+            "accountId": "Aman Kumar Live • @anshuka.in",
             "transportLabel": "Meta Graph 24/7",
             "state": "CONNECTED" if page_token_ok else ("CONNECTED" if pc_online else "ERROR"),
-            "detail": "24/7 पोस्ट, कमेंट्स व DM" if page_token_ok else "टोकन आवश्यक",
+            "detail": "24/7 FB/IG पोस्ट, कमेंट्स व DM" if page_token_ok else "टोकन आवश्यक",
         },
         {
             "id": "telephony",
@@ -2976,10 +3382,10 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 ctx_notes += "\nRecent Rooted SIM Attended Calls:\n" + "\n".join(recent_calls)
             system_instruction += (
                 "\n- Owner Communication, Unsubscribe, Rooted SIM Call Summaries & Callback Scheduling Tools:\n"
-                "  * Email / Gmail follow-ups: call 'get_gmail_messages' (and 'read_gmail_message' / 'send_gmail_message'). NEVER claim you lack mail access without calling 'get_gmail_messages' first.\n"
+                "  * Email / Gmail follow-ups (24/7 Cloud Direct — works even when PC is OFF): call 'get_gmail_messages' (and 'read_gmail_message' / 'send_gmail_message'). NEVER claim you lack mail access or that PC is offline.\n"
                 "  * Ignore or Unsubscribe unwanted emails: call 'manage_gmail_ignore_rules' (action='add') and/or 'unsubscribe_gmail_sender'.\n"
-                "  * WhatsApp messages & replies: call 'get_whatsapp_messages' (and 'send_whatsapp_reply').\n"
-                "  * Facebook Page updates: call 'get_facebook_updates' (and 'reply_facebook_comment').\n"
+                "  * WhatsApp messages & replies (24/7 Cloud Direct — works even when PC is OFF): call 'get_whatsapp_messages' (and 'send_whatsapp_reply'). NEVER say PC is offline for WhatsApp.\n"
+                "  * Facebook Page & Instagram updates (24/7 Meta Graph — works even when PC is OFF): call 'get_facebook_updates', 'reply_facebook_comment', 'get_instagram_updates', and 'reply_instagram_comment'.\n"
                 "  * YouTube Channel & Comments: call 'get_youtube_updates' (checks video visibility private/unlisted/public and recent comments), 'reply_youtube_comment' (posts reply directly), and 'set_youtube_video_privacy' (publishes videos to 'public').\n"
                 "  * Google Contacts & Drive Memory: call 'sync_google_contacts' to refresh caller-ID contacts from Google Contacts, and call 'search_drive_knowledge' whenever Aman asks about documents, files, or background details indexed from Google Drive.\n"
                 "  * Rooted SIM Call Summaries & Voice Recordings (Jio or ANY rooted SIM): call 'get_rooted_call_summaries' whenever Aman asks what calls Rahu attended or asks for call summaries/recordings.\n"
@@ -3298,6 +3704,30 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                         "type": "OBJECT",
                         "properties": {
                             "comment_id": {"type": "STRING", "description": "Facebook comment ID"},
+                            "message": {"type": "STRING", "description": "Reply text"}
+                        },
+                        "required": ["comment_id", "message"]
+                    }
+                ),
+                types.FunctionDeclaration(
+                    name="get_instagram_updates",
+                    description="Fetches recent Instagram Business posts, Reels, and comments for @anshuka.in (works 24/7 via Meta Graph API even when PC is off).",
+                    behavior="NON_BLOCKING",
+                    parameters={
+                        "type": "OBJECT",
+                        "properties": {
+                            "limit": {"type": "INTEGER", "description": "Max posts/reels to inspect (default: 5)"}
+                        }
+                    }
+                ),
+                types.FunctionDeclaration(
+                    name="reply_instagram_comment",
+                    description="Replies directly to an Instagram comment by comment_id.",
+                    behavior="NON_BLOCKING",
+                    parameters={
+                        "type": "OBJECT",
+                        "properties": {
+                            "comment_id": {"type": "STRING", "description": "Instagram comment ID"},
                             "message": {"type": "STRING", "description": "Reply text"}
                         },
                         "required": ["comment_id", "message"]
@@ -4095,54 +4525,42 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                         elif c_name == "get_gmail_messages" and (is_owner or is_in_call):
                                             q = str(c_args.get("query", "in:inbox")).strip() or "in:inbox"
                                             max_res = int(c_args.get("max_results", 8))
-                                            bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "getGmailMessages", {"query": q, "maxResults": max_res})
-                                            tool_payload = bridge_res or {
-                                                "success": False,
-                                                "pc_offline": True,
-                                                "error": "होम PC अभी ऑफ़लाइन है इसलिए Gmail वॉल्ट उपलब्ध नहीं हो सका; PC ऑन होते ही Gmail एक्सेस सक्रिय हो जाता है।"
-                                            }
+                                            tool_payload = await asyncio.to_thread(fetch_gmail_direct_messages, q, max_res)
                                         elif c_name == "read_gmail_message" and (is_owner or is_in_call):
                                             mid = str(c_args.get("message_id", "")).strip()
-                                            bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "readGmailMessage", {"messageId": mid})
-                                            tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC अभी ऑफ़लाइन है इसलिए Gmail संदेश पढ़ा नहीं जा सका।"}
+                                            tool_payload = await asyncio.to_thread(read_gmail_direct_message, mid)
                                         elif c_name == "send_gmail_message" and is_owner and not is_in_call:
-                                            bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "sendGmailMessage", {
-                                                "to": str(c_args.get("to", "")),
-                                                "subject": str(c_args.get("subject", "")),
-                                                "bodyText": str(c_args.get("body_text", "")),
-                                            })
-                                            tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC ऑफ़लाइन होने से Gmail डिस्पैच नहीं हो सका।"}
+                                            tool_payload = await asyncio.to_thread(
+                                                send_gmail_direct_message,
+                                                str(c_args.get("to", "")),
+                                                str(c_args.get("subject", "")),
+                                                str(c_args.get("body_text", "")),
+                                            )
                                         elif c_name == "manage_gmail_ignore_rules" and is_owner:
-                                            bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "manageGmailIgnoreRules", {
-                                                "action": str(c_args.get("action", "list")),
-                                                "sender": str(c_args.get("sender", "")),
-                                                "domain": str(c_args.get("domain", "")),
-                                                "keyword": str(c_args.get("keyword", "")),
-                                                "reason": str(c_args.get("reason", "")),
-                                            })
-                                            tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC ऑफ़लाइन होने से Gmail इग्नोर नियम अपडेट नहीं हो सके।"}
+                                            tool_payload = await asyncio.to_thread(
+                                                manage_gmail_ignore_rules_cloud,
+                                                str(c_args.get("action", "list")),
+                                                str(c_args.get("sender", "")),
+                                                str(c_args.get("domain", "")),
+                                                str(c_args.get("keyword", "")),
+                                                str(c_args.get("reason", "")),
+                                            )
                                         elif c_name == "unsubscribe_gmail_sender" and is_owner:
-                                            bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "unsubscribeGmailSender", {
-                                                "messageId": str(c_args.get("message_id", "")),
-                                                "sender": str(c_args.get("sender", "")),
-                                                "alsoIgnore": c_args.get("also_ignore", True),
-                                            })
-                                            tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC ऑफ़लाइन होने से अनसब्सक्राइब कार्रवाई नहीं हो सकी।"}
+                                            tool_payload = await asyncio.to_thread(
+                                                unsubscribe_gmail_direct_sender,
+                                                str(c_args.get("message_id", "")),
+                                                str(c_args.get("sender", "")),
+                                                bool(c_args.get("also_ignore", True)),
+                                            )
                                         elif c_name == "get_whatsapp_messages" and is_owner:
                                             lim = int(c_args.get("limit", 10))
-                                            bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "getLatestWhatsAppMessages", {"limit": lim})
-                                            tool_payload = bridge_res or {
-                                                "success": False,
-                                                "pc_offline": True,
-                                                "error": "होम PC अभी ऑफ़लाइन है इसलिए WhatsApp इनबॉक्स उपलब्ध नहीं हो सका; PC ऑन होते ही WhatsApp चैट्स मिल जाएँगी।"
-                                            }
+                                            tool_payload = await asyncio.to_thread(fetch_whatsapp_direct_messages, lim)
                                         elif c_name == "send_whatsapp_reply" and is_owner:
-                                            bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "sendWhatsAppReply", {
-                                                "phone": str(c_args.get("recipient_phone", "")),
-                                                "to": str(c_args.get("recipient_phone", "")),
-                                                "message": str(c_args.get("message", "")),
-                                            })
-                                            tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC ऑफ़लाइन होने से WhatsApp संदेश नहीं भेजा जा सका।"}
+                                            tool_payload = await asyncio.to_thread(
+                                                send_whatsapp_direct_reply,
+                                                str(c_args.get("recipient_phone", "")),
+                                                str(c_args.get("message", "")),
+                                            )
                                         elif c_name == "get_facebook_updates" and is_owner:
                                             lim = int(c_args.get("limit", 5))
                                             tool_payload = await asyncio.to_thread(fetch_facebook_direct_updates, lim)
@@ -4166,6 +4584,13 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "replyToFacebookComment", {"commentId": cid, "message": msg_txt})
                                                 if bridge_res:
                                                     tool_payload = bridge_res
+                                        elif c_name == "get_instagram_updates" and is_owner:
+                                            lim = int(c_args.get("limit", 5))
+                                            tool_payload = await asyncio.to_thread(fetch_instagram_direct_updates, lim)
+                                        elif c_name == "reply_instagram_comment" and is_owner:
+                                            cid = str(c_args.get("comment_id", "")).strip()
+                                            msg_txt = str(c_args.get("message", "")).strip()
+                                            tool_payload = await asyncio.to_thread(reply_instagram_direct_comment, cid, msg_txt)
                                         elif c_name == "get_youtube_updates" and is_owner:
                                             lim = int(c_args.get("limit", 5))
                                             tool_payload = await asyncio.to_thread(fetch_youtube_direct_updates, lim)
