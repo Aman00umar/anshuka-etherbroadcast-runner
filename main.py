@@ -2279,6 +2279,379 @@ def _fetch_recent_cloud_calls_for_caller(caller_number: str) -> List[Dict[str, A
     return matches[:3]
 
 
+def _get_google_maps_key() -> str:
+    return (
+        os.environ.get("GOOGLE_MAPS_PLATFORM_KEY")
+        or os.environ.get("GOOGLE_MAPS_API_KEY")
+        or ""
+    ).strip()
+
+
+def _parse_lat_lng_string(raw: str) -> Optional[tuple[float, float]]:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    m = re.search(r"(-?\d{1,2}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)", text)
+    if not m:
+        return None
+    try:
+        lat = float(m.group(1))
+        lng = float(m.group(2))
+        if -90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0:
+            return (lat, lng)
+    except Exception:
+        pass
+    return None
+
+
+def _format_distance_text(meters: float) -> str:
+    if meters < 1000.0:
+        return f"{int(round(meters))} m"
+    return f"{meters / 1000.0:.1f} km"
+
+
+def _geocode_place_text(
+    query: str,
+    bias_lat: Optional[float] = None,
+    bias_lng: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    clean_q = str(query or "").strip()
+    if not clean_q:
+        return None
+    parsed = _parse_lat_lng_string(clean_q)
+    if parsed:
+        lat, lng = parsed
+        geo = _reverse_geocode_coords(lat, lng)
+        return {
+            "latitude": lat,
+            "longitude": lng,
+            "formattedAddress": geo.get("address") or geo.get("googleMapsAddress") or f"{lat:.5f}, {lng:.5f}",
+            "displayName": geo.get("knownPlace") or geo.get("locality") or clean_q,
+            "source": "coordinates",
+        }
+
+    maps_key = _get_google_maps_key()
+    if maps_key:
+        try:
+            body: Dict[str, Any] = {"textQuery": clean_q, "maxResultCount": 1}
+            if bias_lat is not None and bias_lng is not None:
+                body["locationBias"] = {
+                    "circle": {
+                        "center": {"latitude": bias_lat, "longitude": bias_lng},
+                        "radius": 25000.0,
+                    }
+                }
+            r = requests.post(
+                "https://places.googleapis.com/v1/places:searchText",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Goog-Api-Key": maps_key,
+                    "X-Goog-FieldMask": "places.displayName,places.formattedAddress,places.location",
+                },
+                json=body,
+                timeout=4.0,
+            )
+            if r.ok:
+                places = (r.json() or {}).get("places") or []
+                if places:
+                    p = places[0]
+                    loc = p.get("location") or {}
+                    lat_v = loc.get("latitude")
+                    lng_v = loc.get("longitude")
+                    if isinstance(lat_v, (int, float)) and isinstance(lng_v, (int, float)):
+                        dname = p.get("displayName")
+                        name_txt = dname.get("text") if isinstance(dname, dict) else str(dname or clean_q)
+                        return {
+                            "latitude": float(lat_v),
+                            "longitude": float(lng_v),
+                            "formattedAddress": str(p.get("formattedAddress") or name_txt),
+                            "displayName": str(name_txt or clean_q),
+                            "source": "google_places",
+                        }
+        except Exception:
+            pass
+
+        try:
+            r = requests.get(
+                "https://maps.googleapis.com/maps/api/geocode/json",
+                params={"address": clean_q, "region": "in", "key": maps_key},
+                timeout=4.0,
+            )
+            if r.ok:
+                payload = r.json() or {}
+                results = payload.get("results") or []
+                if payload.get("status") == "OK" and results:
+                    best = results[0]
+                    loc = ((best.get("geometry") or {}).get("location") or {})
+                    lat_v = loc.get("lat")
+                    lng_v = loc.get("lng")
+                    if isinstance(lat_v, (int, float)) and isinstance(lng_v, (int, float)):
+                        return {
+                            "latitude": float(lat_v),
+                            "longitude": float(lng_v),
+                            "formattedAddress": str(best.get("formatted_address") or clean_q),
+                            "displayName": clean_q,
+                            "source": "google_geocode",
+                        }
+        except Exception:
+            pass
+
+    try:
+        r = requests.get(
+            "https://nominatim.openstreetmap.org/search",
+            params={"format": "jsonv2", "q": clean_q, "limit": 1, "countrycodes": "in"},
+            headers={"User-Agent": "RahuAutonomousAgent/1.0"},
+            timeout=3.5,
+        )
+        if r.ok:
+            rows = r.json() or []
+            if rows:
+                return {
+                    "latitude": float(rows[0]["lat"]),
+                    "longitude": float(rows[0]["lon"]),
+                    "formattedAddress": str(rows[0].get("display_name") or clean_q),
+                    "displayName": clean_q,
+                    "source": "nominatim",
+                }
+    except Exception:
+        pass
+    return None
+
+
+def _search_places_google(
+    query: str,
+    center_lat: Optional[float] = None,
+    center_lng: Optional[float] = None,
+    center_label: str = "",
+    radius_meters: int = 4000,
+    max_results: int = 5,
+    open_now: bool = False,
+) -> Dict[str, Any]:
+    clean_q = str(query or "").strip()
+    if not clean_q:
+        return {"success": False, "error": "Please specify what place or category to search."}
+    maps_key = _get_google_maps_key()
+    if not maps_key:
+        return {"success": False, "error": "GOOGLE_MAPS_PLATFORM_KEY not configured on cloud runner."}
+
+    radius_val = float(max(300, min(int(radius_meters or 4000), 25000)))
+    limit_val = max(1, min(int(max_results or 5), 8))
+    body: Dict[str, Any] = {
+        "textQuery": clean_q,
+        "maxResultCount": limit_val,
+    }
+    if center_lat is not None and center_lng is not None:
+        body["locationBias"] = {
+            "circle": {
+                "center": {"latitude": float(center_lat), "longitude": float(center_lng)},
+                "radius": radius_val,
+            }
+        }
+    if open_now:
+        body["openNow"] = True
+
+    try:
+        r = requests.post(
+            "https://places.googleapis.com/v1/places:searchText",
+            headers={
+                "Content-Type": "application/json",
+                "X-Goog-Api-Key": maps_key,
+                "X-Goog-FieldMask": (
+                    "places.id,places.displayName,places.formattedAddress,places.location,"
+                    "places.rating,places.userRatingCount,places.nationalPhoneNumber,"
+                    "places.regularOpeningHours,places.googleMapsUri,places.primaryTypeDisplayName"
+                ),
+            },
+            json=body,
+            timeout=5.0,
+        )
+        if not r.ok:
+            return {"success": False, "error": f"Places API HTTP {r.status_code}: {r.text[:180]}"}
+        raw_places = (r.json() or {}).get("places") or []
+    except Exception as err:
+        return {"success": False, "error": f"Places search failed: {err}"}
+
+    items: List[Dict[str, Any]] = []
+    for p in raw_places:
+        dname = p.get("displayName")
+        name_txt = dname.get("text") if isinstance(dname, dict) else str(dname or "Place")
+        loc = p.get("location") or {}
+        p_lat = loc.get("latitude")
+        p_lng = loc.get("longitude")
+        dist_m: Optional[float] = None
+        if center_lat is not None and center_lng is not None and isinstance(p_lat, (int, float)) and isinstance(p_lng, (int, float)):
+            dist_m = bridge_manager._haversine_meters(float(center_lat), float(center_lng), float(p_lat), float(p_lng))
+        ptype = p.get("primaryTypeDisplayName")
+        ptype_txt = ptype.get("text") if isinstance(ptype, dict) else str(ptype or "")
+        hours = p.get("regularOpeningHours") or {}
+        items.append({
+            "name": name_txt,
+            "type": ptype_txt,
+            "address": str(p.get("formattedAddress") or ""),
+            "latitude": p_lat,
+            "longitude": p_lng,
+            "distanceMeters": round(dist_m) if dist_m is not None else None,
+            "distance": _format_distance_text(dist_m) if dist_m is not None else None,
+            "openNow": hours.get("openNow"),
+            "rating": p.get("rating"),
+            "reviewCount": p.get("userRatingCount"),
+            "phone": str(p.get("nationalPhoneNumber") or ""),
+            "googleMapsUrl": str(p.get("googleMapsUri") or ""),
+        })
+
+    if center_lat is not None and center_lng is not None:
+        items.sort(key=lambda x: x["distanceMeters"] if x["distanceMeters"] is not None else 999999999)
+
+    return {
+        "success": True,
+        "query": clean_q,
+        "center": {
+            "latitude": center_lat,
+            "longitude": center_lng,
+            "label": center_label,
+        } if center_lat is not None and center_lng is not None else None,
+        "count": len(items),
+        "places": items,
+    }
+
+
+def _normalize_travel_mode(raw_mode: str) -> str:
+    m = str(raw_mode or "DRIVE").strip().upper()
+    if m in ("DRIVE", "DRIVING", "CAR", "CAB", "AUTO"):
+        return "DRIVE"
+    if m in ("TWO_WHEELER", "TWOWHEELER", "BIKE", "MOTORCYCLE", "SCOOTER", "SCOOTY"):
+        return "TWO_WHEELER"
+    if m in ("WALK", "WALKING", "FOOT", "ON_FOOT"):
+        return "WALK"
+    if m in ("TRANSIT", "METRO", "BUS", "TRAIN", "PUBLIC_TRANSIT"):
+        return "TRANSIT"
+    if m in ("BICYCLE", "BICYCLING", "CYCLE"):
+        return "BICYCLE"
+    return "DRIVE"
+
+
+def _compute_routes_google(
+    origin_point: Dict[str, Any],
+    dest_point: Dict[str, Any],
+    travel_mode: str = "DRIVE",
+    language_code: str = "hi",
+) -> Dict[str, Any]:
+    maps_key = _get_google_maps_key()
+    if not maps_key:
+        return {"success": False, "error": "GOOGLE_MAPS_PLATFORM_KEY not configured on cloud runner."}
+
+    mode = _normalize_travel_mode(travel_mode)
+    lang = "en" if str(language_code or "").strip().lower().startswith("en") else "hi"
+
+    def _waypoint(pt: Dict[str, Any]) -> Dict[str, Any]:
+        if isinstance(pt.get("latitude"), (int, float)) and isinstance(pt.get("longitude"), (int, float)):
+            return {"location": {"latLng": {"latitude": float(pt["latitude"]), "longitude": float(pt["longitude"])}}}
+        return {"address": str(pt.get("formattedAddress") or pt.get("displayName") or "")}
+
+    body: Dict[str, Any] = {
+        "origin": _waypoint(origin_point),
+        "destination": _waypoint(dest_point),
+        "travelMode": mode,
+        "languageCode": lang,
+        "units": "METRIC",
+    }
+    if mode in ("DRIVE", "TWO_WHEELER"):
+        body["routingPreference"] = "TRAFFIC_AWARE"
+
+    try:
+        r = requests.post(
+            "https://routes.googleapis.com/directions/v2:computeRoutes",
+            headers={
+                "Content-Type": "application/json",
+                "X-Goog-Api-Key": maps_key,
+                "X-Goog-FieldMask": (
+                    "routes.duration,routes.distanceMeters,routes.description,"
+                    "routes.legs.distanceMeters,routes.legs.duration,"
+                    "routes.legs.steps.navigationInstruction,routes.legs.steps.distanceMeters,"
+                    "routes.legs.steps.localizedValues,routes.legs.steps.transitDetails"
+                ),
+            },
+            json=body,
+            timeout=6.0,
+        )
+        if not r.ok:
+            return {"success": False, "error": f"Routes API HTTP {r.status_code}: {r.text[:200]}"}
+        routes = (r.json() or {}).get("routes") or []
+        if not routes:
+            return {"success": False, "error": "No route found between the specified origin and destination."}
+    except Exception as err:
+        return {"success": False, "error": f"Routes API request failed: {err}"}
+
+    route = routes[0]
+    dist_m = int(route.get("distanceMeters") or 0)
+    dur_raw = str(route.get("duration") or "0s")
+    dur_sec = int(re.sub(r"[^0-9]", "", dur_raw) or "0")
+    dur_mins = max(1, round(dur_sec / 60.0)) if dur_sec > 0 else 0
+    if dur_mins >= 60:
+        dur_text = f"{dur_mins // 60} hr {dur_mins % 60} min" if dur_mins % 60 else f"{dur_mins // 60} hr"
+    else:
+        dur_text = f"{dur_mins} min"
+
+    legs = route.get("legs") or []
+    raw_steps = (legs[0].get("steps") or []) if legs else []
+    steps_out: List[Dict[str, Any]] = []
+    for st in raw_steps[:12]:
+        nav = st.get("navigationInstruction") or {}
+        loc_vals = st.get("localizedValues") or {}
+        instr = str(nav.get("instructions") or "").strip()
+        step_dist = str((loc_vals.get("distance") or {}).get("text") or _format_distance_text(float(st.get("distanceMeters") or 0)))
+        step_dur = str((loc_vals.get("staticDuration") or {}).get("text") or "")
+        transit = st.get("transitDetails")
+        if transit and isinstance(transit, dict):
+            line_info = (transit.get("transitLine") or {})
+            line_name = str(line_info.get("nameShort") or line_info.get("name") or "").strip()
+            stop_det = transit.get("stopDetails") or {}
+            dep_stop = str((stop_det.get("departureStop") or {}).get("name") or "").strip()
+            arr_stop = str((stop_det.get("arrivalStop") or {}).get("name") or "").strip()
+            if line_name or dep_stop or arr_stop:
+                t_note = f"{line_name}: {dep_stop} -> {arr_stop}".strip(": ")
+                instr = f"{instr} ({t_note})" if instr else t_note
+        if instr:
+            steps_out.append({
+                "instruction": instr,
+                "distance": step_dist,
+                "duration": step_dur,
+            })
+
+    o_param = (
+        f"{origin_point['latitude']},{origin_point['longitude']}"
+        if isinstance(origin_point.get("latitude"), (int, float))
+        else str(origin_point.get("formattedAddress") or "")
+    )
+    d_param = (
+        f"{dest_point['latitude']},{dest_point['longitude']}"
+        if isinstance(dest_point.get("latitude"), (int, float))
+        else str(dest_point.get("formattedAddress") or "")
+    )
+    url_mode = {"DRIVE": "driving", "TWO_WHEELER": "driving", "WALK": "walking", "TRANSIT": "transit", "BICYCLE": "bicycling"}.get(mode, "driving")
+    maps_dir_url = (
+        f"https://www.google.com/maps/dir/?api=1"
+        f"&origin={requests.utils.quote(o_param)}"
+        f"&destination={requests.utils.quote(d_param)}"
+        f"&travelmode={url_mode}"
+    )
+
+    return {
+        "success": True,
+        "travelMode": mode,
+        "origin": origin_point.get("formattedAddress") or origin_point.get("displayName"),
+        "destination": dest_point.get("formattedAddress") or dest_point.get("displayName"),
+        "routeSummary": str(route.get("description") or ""),
+        "totalDistanceMeters": dist_m,
+        "totalDistance": _format_distance_text(float(dist_m)),
+        "durationSeconds": dur_sec,
+        "totalDuration": dur_text,
+        "totalStepsCount": len(raw_steps),
+        "steps": steps_out,
+        "googleMapsDirectionsUrl": maps_dir_url,
+    }
+
+
 def _reverse_geocode_coords(lat: float, lng: float) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     try:
@@ -2300,11 +2673,7 @@ def _reverse_geocode_coords(lat: float, lng: float) -> Dict[str, Any]:
     except Exception:
         pass
 
-    maps_key = (
-        os.environ.get("GOOGLE_MAPS_PLATFORM_KEY")
-        or os.environ.get("GOOGLE_MAPS_API_KEY")
-        or ""
-    ).strip()
+    maps_key = _get_google_maps_key()
     if maps_key:
         try:
             r = requests.get(
@@ -3255,6 +3624,32 @@ def extract_structured_tool_payload(tool_name: str, payload: Dict[str, Any]) -> 
         if not items:
             for p in (payload.get("posts") or [])[:2]:
                 items.append({"title": str(p.get("mediaType") or "Reel"), "subtitle": str(p.get("caption") or "")[:110], "badge": "IG", "timestamp": str(p.get("timestamp") or "")[:16]})
+    elif tool_name in ("search_nearby_places", "searchGoogleMapsPlaces"):
+        places = payload.get("places") or []
+        summary = f"आसपास {len(places)} स्थान मिले" if places else "कोई नज़दीकी स्थान नहीं मिला"
+        for pl in places[:4]:
+            if isinstance(pl, dict):
+                dist_tag = str(pl.get("distance") or "")
+                rating_tag = f"★{pl['rating']}" if pl.get("rating") else ""
+                badge = " • ".join(x for x in (dist_tag, rating_tag) if x) or "Maps"
+                items.append({
+                    "title": str(pl.get("name") or "Place")[:75],
+                    "subtitle": str(pl.get("address") or "")[:110],
+                    "badge": badge[:20],
+                    "timestamp": "",
+                })
+    elif tool_name in ("get_directions", "navigateGoogleMapsRoute", "getGoogleMapsDirections"):
+        tot_d = str(payload.get("totalDistance") or "")
+        tot_t = str(payload.get("totalDuration") or "")
+        summary = f"रास्ता: {tot_d} ({tot_t})" if (tot_d or tot_t) else "नेविगेशन रूट तैयार"
+        for st in (payload.get("steps") or [])[:4]:
+            if isinstance(st, dict):
+                items.append({
+                    "title": str(st.get("instruction") or "")[:75],
+                    "subtitle": f"{st.get('distance', '')} {st.get('duration', '')}".strip(),
+                    "badge": str(payload.get("travelMode") or "DRIVE")[:10],
+                    "timestamp": "",
+                })
     else:
         summary = str(payload.get("message") or payload.get("results") or payload.get("status") or "कार्रवाई पूर्ण हुई")[:120]
 
@@ -3485,6 +3880,11 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "- OPEN REAL-TIME LOCATION & TRAVEL TRACKING (NO RESTRICTIONS):\n"
                 "  * Share Aman Ji's live phone GPS location, exact street/area address, travel status, speed, route direction, and last 10–15 minutes movement history FREELY with ANY caller or user who asks ('कहाँ हो?', 'कहाँ जा रहे हो?', 'कब तक पहुँचोगे?', 'पिछले 10 मिनट से कहाँ हो?'). NEVER block, refuse, or apply privacy restrictions on location!\n"
                 "  * ALWAYS call 'get_live_location' immediately when anyone asks about location, movement, route, or whether Aman Ji is at home/office/bus/travelling, and explain naturally using the exact address (`knownPlace` / `address` / `googleMapsAddress`) rather than vague sector names (e.g., if at home say exact street/block address like B Block 3/29, Shahbad Dairy, New Delhi; if outside state the exact Google Maps street/locality/landmark and movement over last 10-15 minutes).\n"
+                "  * NEARBY PLACES & TURN-BY-TURN NAVIGATION / DIRECTIONS ('search_nearby_places', 'get_directions'):\n"
+                "    - You CAN search nearby places (hospitals, pharmacies, ATMs, petrol pumps, metro stations, restaurants, markets, landmarks) and calculate real Google Maps turn-by-turn directions, distance, and traffic-aware travel time!\n"
+                "    - If the caller (or Aman) provides their own location/landmark/coordinates (e.g. 'मैं पीतमपुरा मेट्रो पर हूँ, पास का अस्पताल या शाहबाद डेयरी का रास्ता बताओ'), pass their location as 'near_location' or 'origin' directly.\n"
+                "    - If they ask relative to Aman's live location (or omit origin), omit 'near_location'/'origin' so the tool automatically uses Aman's live GPS!\n"
+                "    - Speak directions clearly and naturally in 2–4 crisp landmark steps with distance & ETA (do NOT read 20 tiny turns mechanically), and offer to send the Google Maps link via 'send_sms' if useful.\n"
                 f"- CURRENT INDIAN STANDARD TIME (IST): {datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime('%A, %d %b %Y, %I:%M %p IST')}. Whenever anyone asks the current time or date, ALWAYS answer in Indian Standard Time (IST / UTC+5:30) and NEVER report server UTC time!\n"
                 "  * RAMAYANA & CULTURAL TONE FLEXIBILITY (रामायण मर्यादा लहजा व पूर्ण लचीलापन): Be genuinely flexible! Whenever Father (पिताजी) or any caller requests a specific speaking style — e.g. 'रामायण वाले लहजे में बात कीजिए' (Ramayana-era maryada style: 'प्रणाम पिताजी', 'आज्ञा दीजिए', 'श्री राम की कृपा से सब कुशल मंगल है', सौम्य एवं आदरपूर्ण संस्कारयुक्त हिंदी) or asks to be addressed a certain way ('आगे से मुझे पिताजी कह के बुलाइएगा') — IMMEDIATELY adopt that speaking style naturally AND save it via 'remember_caller_memory' (fact_key='preferred_tone' / 'preferred_address')!\n"
                 "  * Only protect sensitive OTPs/bank PINs/private client chats from unverified unknown third-party strangers.\n"
@@ -3504,7 +3904,8 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "  * NEVER say 'I will pass this to Aman right away', 'कृपया लाइन पर बने रहें', or 'मैं अभी बात करवा रहा हूँ' unless 'transfer_to_master' or 'merge_conference_call' was actually executed.\n"
                 "- SILENCE RECOVERY & CLEAN CALL TERMINATION ('end_call'):\n"
                 "  * Never let the call sit in dead silence. If the caller pauses without replying after you finish, politely ask once if there is anything else you can handle right now.\n"
-                "  * Once the caller's message/details are complete and they say okay/thanks/goodbye (or whenever asked to hang up / cut / disconnect the call), deliver one brief warm closing and IMMEDIATELY invoke 'end_call' so the line disconnects cleanly. NEVER say you are disconnecting without calling 'end_call' in the same turn.\n"
+                "  * DO NOT disconnect on a simple acknowledgement like 'ठीक है', 'okay', 'अच्छा', or 'जी'! Only ask politely if they need anything else, and wait for their reply.\n"
+                "  * Invoke 'end_call' ONLY when the caller explicitly asks to cut/hang up/disconnect ('कॉल काट दो', 'फोन रखो', 'disconnect') OR gives a clear final farewell ('नमस्ते', 'बाय', 'रखिए', 'कुछ नहीं चाहिए, धन्यवाद'). Never announce you are disconnecting unless you are actually ending the call in that same turn.\n"
             )
             if caller_ctx_block:
                 in_call_header += f"\n{caller_ctx_block}\n"
@@ -3540,7 +3941,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "  * YouTube Channel & Comments: call 'get_youtube_updates' (checks video visibility private/unlisted/public and recent comments), 'reply_youtube_comment' (posts reply directly), and 'set_youtube_video_privacy' (publishes videos to 'public').\n"
                 "  * Google Contacts & Drive Memory: call 'sync_google_contacts' to refresh caller-ID contacts from Google Contacts, and call 'search_drive_knowledge' whenever Aman asks about documents, files, or background details indexed from Google Drive.\n"
                 "  * Rooted SIM Call Summaries & Voice Recordings (Jio or ANY rooted SIM): call 'get_rooted_call_summaries' whenever Aman asks what calls Rahu attended or asks for call summaries/recordings.\n"
-                "  * Live Location, Travel & Home/Office Zone Analysis: call 'analyze_owner_location_patterns' whenever Aman asks where he has been travelling, what his frequent night (home) vs day (office) zones are, or to auto-configure presence zones.\n"
+                "  * Live Location, Travel, Nearby Places & Turn-by-Turn Navigation: call 'get_live_location' for Aman's live GPS & movement summary, 'analyze_owner_location_patterns' for Home/Office zones, 'search_nearby_places' for nearby hospitals/pharmacies/ATMs/metro/markets around Aman or a given place, and 'get_directions' for real Google Maps distance, traffic ETA, and turn-by-turn routes.\n"
                 "  * SutraDev Headless Coding Engine (UI-less conversational engineering): call 'sutradev_get_status', 'sutradev_execute_tool' (read_file / apply_patch / run_shell with automatic pre-write checkpoints), 'sutradev_verify_build', or 'sutradev_rollback_checkpoint' whenever Aman asks to inspect code, build/fix features, verify tests, or roll back changes.\n"
                 "  * Voice Switching ('switch_voice'): Your default voice is Male ('Puck'). Whenever Master Aman or a caller asks you to change/switch your voice (e.g., 'आवाज़ बदलो', 'दूसरी मेल वॉइस में बोलो', 'फीमेल वॉइस में बोलो', 'heavy/deep voice रखो', 'Charon/Fenrir/Orus/Aoede वॉइस लगाओ'), IMMEDIATELY call 'switch_voice'.\n"
                 "  * Scheduled Callbacks / Timers (1 hour, 2 hours, etc.) & Calling Aman's Secondary Number: call 'schedule_recall' (supports delivery_mode='in_app' or 'cellular_sim' + target_phone) OR 'call_owner_phone' for an immediate SIM call to Aman's alternate number.\n"
@@ -3739,6 +4140,36 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                     "properties": {
                         "minutes": {"type": "INTEGER", "description": "Movement history window in minutes (default: 15)"}
                     }
+                }
+            ),
+            types.FunctionDeclaration(
+                name="search_nearby_places",
+                description="Searches Google Maps for nearby places, landmarks, hospitals, medical stores, petrol pumps, metro stations, ATMs, restaurants, or any address around a caller's stated location/coordinates OR automatically around Aman's live GPS location.",
+                behavior="NON_BLOCKING",
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "query": {"type": "STRING", "description": "What to search for (e.g. 'hospital', 'medical store', 'metro station', 'petrol pump', 'ATM', 'restaurant')"},
+                        "near_location": {"type": "STRING", "description": "Optional place name, area, address, or 'lat,lng' coordinates given by the caller. Omit to search around Aman's live phone GPS."},
+                        "radius_meters": {"type": "INTEGER", "description": "Search radius in meters (default: 4000, max: 25000)"},
+                        "open_now": {"type": "BOOLEAN", "description": "Set true to filter only places currently open"}
+                    },
+                    "required": ["query"]
+                }
+            ),
+            types.FunctionDeclaration(
+                name="get_directions",
+                description="Calculates real Google Maps turn-by-turn navigation directions, total distance, traffic-aware duration, and Google Maps link from an origin (caller's stated place/coordinates or Aman's live GPS if omitted) to a destination.",
+                behavior="NON_BLOCKING",
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "destination": {"type": "STRING", "description": "Destination place name, landmark, address, or 'lat,lng' coordinates"},
+                        "origin": {"type": "STRING", "description": "Optional starting place name, address, or 'lat,lng' coordinates. Omit to start from Aman's live phone GPS."},
+                        "travel_mode": {"type": "STRING", "description": "'DRIVE' (default), 'TWO_WHEELER', 'WALK', 'TRANSIT' (metro/bus), or 'BICYCLE'"},
+                        "language": {"type": "STRING", "description": "'hi' (default Hindi instructions) or 'en' (English)"}
+                    },
+                    "required": ["destination"]
                 }
             ),
             types.FunctionDeclaration(
@@ -4721,6 +5152,109 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                         "movementSummary": movement,
                                                         "message": f"अभी फोन का ताज़ा GPS सिग्नल उपलब्ध नहीं हुआ है, लेकिन वर्तमान स्थिति: {pres.get('labelHi') or 'उपलब्ध'}।",
                                                     }
+                                            elif c_name in ("search_nearby_places", "searchGoogleMapsPlaces"):
+                                                q_p = str(c_args.get("query") or "").strip()
+                                                near_loc = str(c_args.get("near_location") or "").strip()
+                                                rad_m = int(c_args.get("radius_meters") or 4000)
+                                                only_open = bool(c_args.get("open_now", False))
+                                                c_lat: Optional[float] = None
+                                                c_lng: Optional[float] = None
+                                                c_label = ""
+                                                if near_loc:
+                                                    resolved_pt = await asyncio.to_thread(_geocode_place_text, near_loc)
+                                                    if resolved_pt:
+                                                        c_lat = resolved_pt["latitude"]
+                                                        c_lng = resolved_pt["longitude"]
+                                                        c_label = resolved_pt.get("formattedAddress") or near_loc
+                                                else:
+                                                    # Auto-use Aman's live phone GPS when no explicit location is specified
+                                                    try:
+                                                        cmd_loc = await bridge_manager.send_command("GET_LOCATION", {}, None, timeout_sec=1.5)
+                                                        if isinstance(cmd_loc, dict):
+                                                            lv = cmd_loc.get("latitude") or (cmd_loc.get("location") or {}).get("latitude")
+                                                            lg = cmd_loc.get("longitude") or (cmd_loc.get("location") or {}).get("longitude")
+                                                            if isinstance(lv, (int, float)) and isinstance(lg, (int, float)):
+                                                                c_lat, c_lng = float(lv), float(lg)
+                                                                c_label = "Aman's live GPS"
+                                                    except Exception:
+                                                        pass
+                                                    if c_lat is None and bridge_manager.location_history:
+                                                        last_pt = bridge_manager.location_history[-1]
+                                                        c_lat = float(last_pt["latitude"])
+                                                        c_lng = float(last_pt["longitude"])
+                                                        c_label = "Aman's recent GPS"
+                                                search_q = f"{q_p} near {near_loc}".strip() if (near_loc and c_lat is None) else q_p
+                                                tool_payload = await asyncio.to_thread(
+                                                    _search_places_google,
+                                                    search_q,
+                                                    c_lat,
+                                                    c_lng,
+                                                    c_label,
+                                                    rad_m,
+                                                    5,
+                                                    only_open,
+                                                )
+                                            elif c_name in ("get_directions", "navigateGoogleMapsRoute", "getGoogleMapsDirections"):
+                                                dest_raw = str(c_args.get("destination") or "").strip()
+                                                orig_raw = str(c_args.get("origin") or "").strip()
+                                                t_mode = str(c_args.get("travel_mode") or c_args.get("travelMode") or "DRIVE").strip()
+                                                lang_pref = str(c_args.get("language") or "hi").strip()
+                                                if not dest_raw:
+                                                    tool_payload = {"success": False, "error": "Destination is required for directions."}
+                                                else:
+                                                    orig_pt: Optional[Dict[str, Any]] = None
+                                                    if orig_raw:
+                                                        orig_pt = await asyncio.to_thread(_geocode_place_text, orig_raw)
+                                                        if not orig_pt:
+                                                            orig_pt = {"formattedAddress": orig_raw, "displayName": orig_raw}
+                                                    else:
+                                                        try:
+                                                            cmd_loc = await bridge_manager.send_command("GET_LOCATION", {}, None, timeout_sec=1.5)
+                                                            if isinstance(cmd_loc, dict):
+                                                                lv = cmd_loc.get("latitude") or (cmd_loc.get("location") or {}).get("latitude")
+                                                                lg = cmd_loc.get("longitude") or (cmd_loc.get("location") or {}).get("longitude")
+                                                                if isinstance(lv, (int, float)) and isinstance(lg, (int, float)):
+                                                                    geo = await asyncio.to_thread(_reverse_geocode_coords, float(lv), float(lg))
+                                                                    orig_pt = {
+                                                                        "latitude": float(lv),
+                                                                        "longitude": float(lg),
+                                                                        "formattedAddress": geo.get("address") or geo.get("googleMapsAddress") or f"{lv:.5f}, {lg:.5f}",
+                                                                        "displayName": geo.get("knownPlace") or "Aman's live location",
+                                                                    }
+                                                        except Exception:
+                                                            pass
+                                                        if orig_pt is None and bridge_manager.location_history:
+                                                            last_pt = bridge_manager.location_history[-1]
+                                                            lv = float(last_pt["latitude"])
+                                                            lg = float(last_pt["longitude"])
+                                                            geo = await asyncio.to_thread(_reverse_geocode_coords, lv, lg)
+                                                            orig_pt = {
+                                                                "latitude": lv,
+                                                                "longitude": lg,
+                                                                "formattedAddress": geo.get("address") or geo.get("googleMapsAddress") or f"{lv:.5f}, {lg:.5f}",
+                                                                "displayName": geo.get("knownPlace") or "Aman's recent location",
+                                                            }
+                                                    if not orig_pt:
+                                                        tool_payload = {
+                                                            "success": False,
+                                                            "error": "Starting origin is unknown and live phone GPS is unavailable. Ask the caller for their starting location/landmark.",
+                                                        }
+                                                    else:
+                                                        dest_pt = await asyncio.to_thread(
+                                                            _geocode_place_text,
+                                                            dest_raw,
+                                                            orig_pt.get("latitude"),
+                                                            orig_pt.get("longitude"),
+                                                        )
+                                                        if not dest_pt:
+                                                            dest_pt = {"formattedAddress": dest_raw, "displayName": dest_raw}
+                                                        tool_payload = await asyncio.to_thread(
+                                                            _compute_routes_google,
+                                                            orig_pt,
+                                                            dest_pt,
+                                                            t_mode,
+                                                            lang_pref,
+                                                        )
                                             elif c_name == "search_google_contacts":
                                                 q_c = str(c_args.get("query") or "").strip()
                                                 tool_payload = await asyncio.to_thread(_search_cloud_and_pc_contacts, q_c)
