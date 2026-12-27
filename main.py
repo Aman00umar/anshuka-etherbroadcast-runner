@@ -2523,11 +2523,138 @@ def _normalize_travel_mode(raw_mode: str) -> str:
         return "TWO_WHEELER"
     if m in ("WALK", "WALKING", "FOOT", "ON_FOOT"):
         return "WALK"
-    if m in ("TRANSIT", "METRO", "BUS", "TRAIN", "PUBLIC_TRANSIT"):
+    if m in ("TRANSIT", "METRO", "SUBWAY", "BUS", "DTC", "DTC BUS", "DTC_BUS", "TRAIN", "RAIL", "PUBLIC_TRANSIT"):
         return "TRANSIT"
     if m in ("BICYCLE", "BICYCLING", "CYCLE"):
         return "BICYCLE"
     return "DRIVE"
+
+
+def _infer_transit_preference(raw_mode: str, explicit_transit_mode: str = "") -> str:
+    for candidate in (explicit_transit_mode, raw_mode):
+        u = str(candidate or "").strip().upper()
+        if any(k in u for k in ("BUS", "DTC")):
+            return "BUS"
+        if any(k in u for k in ("SUBWAY", "METRO")):
+            return "SUBWAY"
+        if any(k in u for k in ("TRAIN", "RAIL")):
+            return "RAIL"
+    return ""
+
+
+def _parse_duration_sec_and_text(dur_raw: Any) -> tuple[int, str]:
+    dur_sec = int(re.sub(r"[^0-9]", "", str(dur_raw or "0")) or "0")
+    dur_mins = max(1, round(dur_sec / 60.0)) if dur_sec > 0 else 0
+    if dur_mins >= 60:
+        dur_text = f"{dur_mins // 60} hr {dur_mins % 60} min" if dur_mins % 60 else f"{dur_mins // 60} hr"
+    else:
+        dur_text = f"{dur_mins} min"
+    return dur_sec, dur_text
+
+
+def _extract_transit_route_option(route: Dict[str, Any], option_num: int) -> Dict[str, Any]:
+    dist_m = int(route.get("distanceMeters") or 0)
+    dur_sec, dur_text = _parse_duration_sec_and_text(route.get("duration"))
+    legs = route.get("legs") or []
+    raw_steps = (legs[0].get("steps") or []) if legs else []
+
+    walk_before_m = 0
+    walk_before_last_hint = ""
+    walk_after_m = 0
+    seen_transit = False
+    transit_legs: List[Dict[str, Any]] = []
+
+    for st in raw_steps:
+        transit = st.get("transitDetails")
+        t_mode = str(st.get("travelMode") or "").upper()
+        if transit and isinstance(transit, dict):
+            seen_transit = True
+            walk_after_m = 0
+            line_info = transit.get("transitLine") or {}
+            vehicle = line_info.get("vehicle") or {}
+            agencies = line_info.get("agencies") or []
+            agency_name = str(agencies[0].get("name") or "").strip() if agencies and isinstance(agencies[0], dict) else ""
+            stop_det = transit.get("stopDetails") or {}
+            loc_vals = transit.get("localizedValues") or {}
+            dep_time = str(((loc_vals.get("departureTime") or {}).get("time") or {}).get("text") or "").strip()
+            arr_time = str(((loc_vals.get("arrivalTime") or {}).get("time") or {}).get("text") or "").strip()
+            dep_stop = str((stop_det.get("departureStop") or {}).get("name") or "").strip()
+            arr_stop = str((stop_det.get("arrivalStop") or {}).get("name") or "").strip()
+            line_short = str(line_info.get("nameShort") or line_info.get("name") or "").strip()
+            headsign = str(transit.get("headsign") or "").strip()
+            stop_count = transit.get("stopCount")
+            veh_type = str(vehicle.get("type") or "BUS").upper()
+            veh_label = str((vehicle.get("name") or {}).get("text") or veh_type).strip()
+            transit_legs.append({
+                "vehicleType": veh_type,
+                "vehicleLabel": veh_label,
+                "agency": agency_name,
+                "lineNumber": line_short,
+                "lineName": str(line_info.get("name") or line_short).strip(),
+                "headsign": headsign,
+                "boardingStop": dep_stop,
+                "boardingTime": dep_time,
+                "alightingStop": arr_stop,
+                "alightingTime": arr_time,
+                "stopCount": stop_count,
+                "distance": _format_distance_text(float(st.get("distanceMeters") or 0)),
+            })
+        elif t_mode == "WALK" or not transit:
+            step_m = int(st.get("distanceMeters") or 0)
+            nav_txt = str((st.get("navigationInstruction") or {}).get("instructions") or "").strip().splitlines()[0] if (st.get("navigationInstruction") or {}).get("instructions") else ""
+            if not seen_transit:
+                walk_before_m += step_m
+                if nav_txt:
+                    walk_before_last_hint = nav_txt
+            else:
+                walk_after_m += step_m
+
+    steps_concise: List[Dict[str, Any]] = []
+    if walk_before_m > 0 and transit_legs:
+        b_stop = transit_legs[0]["boardingStop"] or "बस/मेट्रो स्टॉप"
+        walk_min = max(1, round(walk_before_m / 75.0))
+        hint_suffix = f" ({walk_before_last_hint})" if walk_before_last_hint else ""
+        steps_concise.append({
+            "instruction": f"{b_stop} तक पैदल चलें{hint_suffix}",
+            "distance": _format_distance_text(float(walk_before_m)),
+            "duration": f"{walk_min} min",
+        })
+
+    leg_summaries: List[str] = []
+    for tl in transit_legs:
+        num_label = tl["lineNumber"] or tl["vehicleLabel"]
+        dir_txt = f" ({tl['headsign']} की ओर)" if tl["headsign"] else ""
+        time_txt = f" [{tl['boardingTime']}]" if tl["boardingTime"] else ""
+        stops_txt = f" • {tl['stopCount']} स्टॉप" if tl.get("stopCount") else ""
+        arr_txt = f" [{tl['alightingTime']}]" if tl["alightingTime"] else ""
+        instr = f"{tl['vehicleLabel']} {num_label}{dir_txt}: {tl['boardingStop']}{time_txt} से चढ़ें → {tl['alightingStop']}{arr_txt} पर उतरें{stops_txt}"
+        steps_concise.append({
+            "instruction": instr,
+            "distance": tl["distance"],
+            "duration": "",
+        })
+        leg_summaries.append(instr)
+
+    if walk_after_m > 0:
+        walk_after_min = max(1, round(walk_after_m / 75.0))
+        steps_concise.append({
+            "instruction": "उतरने के बाद गंतव्य तक पैदल चलें",
+            "distance": _format_distance_text(float(walk_after_m)),
+            "duration": f"{walk_after_min} min",
+        })
+
+    return {
+        "optionNumber": option_num,
+        "totalDistance": _format_distance_text(float(dist_m)),
+        "totalDuration": dur_text,
+        "walkToBoardMeters": walk_before_m,
+        "walkToBoard": _format_distance_text(float(walk_before_m)) if walk_before_m > 0 else "0 m",
+        "walkAfterAlight": _format_distance_text(float(walk_after_m)) if walk_after_m > 0 else "0 m",
+        "transfersCount": max(0, len(transit_legs) - 1),
+        "transitLegs": transit_legs,
+        "steps": steps_concise,
+        "summaryText": " | ".join(leg_summaries) if leg_summaries else f"{_format_distance_text(float(dist_m))} ({dur_text})",
+    }
 
 
 def _compute_routes_google(
@@ -2535,12 +2662,14 @@ def _compute_routes_google(
     dest_point: Dict[str, Any],
     travel_mode: str = "DRIVE",
     language_code: str = "hi",
+    transit_mode: str = "",
 ) -> Dict[str, Any]:
     maps_key = _get_google_maps_key()
     if not maps_key:
         return {"success": False, "error": "GOOGLE_MAPS_PLATFORM_KEY not configured on cloud runner."}
 
     mode = _normalize_travel_mode(travel_mode)
+    allowed_transit = _infer_transit_preference(travel_mode, transit_mode) if mode == "TRANSIT" else ""
     lang = "en" if str(language_code or "").strip().lower().startswith("en") else "hi"
 
     def _waypoint(pt: Dict[str, Any]) -> Dict[str, Any]:
@@ -2557,6 +2686,10 @@ def _compute_routes_google(
     }
     if mode in ("DRIVE", "TWO_WHEELER"):
         body["routingPreference"] = "TRAFFIC_AWARE"
+    elif mode == "TRANSIT":
+        body["computeAlternativeRoutes"] = True
+        if allowed_transit:
+            body["transitPreferences"] = {"allowedTravelModes": [allowed_transit]}
 
     try:
         r = requests.post(
@@ -2567,16 +2700,38 @@ def _compute_routes_google(
                 "X-Goog-FieldMask": (
                     "routes.duration,routes.distanceMeters,routes.description,"
                     "routes.legs.distanceMeters,routes.legs.duration,"
+                    "routes.legs.steps.travelMode,"
                     "routes.legs.steps.navigationInstruction,routes.legs.steps.distanceMeters,"
                     "routes.legs.steps.localizedValues,routes.legs.steps.transitDetails"
                 ),
             },
             json=body,
-            timeout=6.0,
+            timeout=7.0,
         )
         if not r.ok:
             return {"success": False, "error": f"Routes API HTTP {r.status_code}: {r.text[:200]}"}
         routes = (r.json() or {}).get("routes") or []
+        if not routes and mode == "TRANSIT" and allowed_transit:
+            # Retry without strict bus-only filter if no direct bus-only route was found
+            body.pop("transitPreferences", None)
+            r2 = requests.post(
+                "https://routes.googleapis.com/directions/v2:computeRoutes",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Goog-Api-Key": maps_key,
+                    "X-Goog-FieldMask": (
+                        "routes.duration,routes.distanceMeters,routes.description,"
+                        "routes.legs.distanceMeters,routes.legs.duration,"
+                        "routes.legs.steps.travelMode,"
+                        "routes.legs.steps.navigationInstruction,routes.legs.steps.distanceMeters,"
+                        "routes.legs.steps.localizedValues,routes.legs.steps.transitDetails"
+                    ),
+                },
+                json=body,
+                timeout=7.0,
+            )
+            if r2.ok:
+                routes = (r2.json() or {}).get("routes") or []
         if not routes:
             return {"success": False, "error": "No route found between the specified origin and destination."}
     except Exception as err:
@@ -2584,39 +2739,43 @@ def _compute_routes_google(
 
     route = routes[0]
     dist_m = int(route.get("distanceMeters") or 0)
-    dur_raw = str(route.get("duration") or "0s")
-    dur_sec = int(re.sub(r"[^0-9]", "", dur_raw) or "0")
-    dur_mins = max(1, round(dur_sec / 60.0)) if dur_sec > 0 else 0
-    if dur_mins >= 60:
-        dur_text = f"{dur_mins // 60} hr {dur_mins % 60} min" if dur_mins % 60 else f"{dur_mins // 60} hr"
-    else:
-        dur_text = f"{dur_mins} min"
+    dur_sec, dur_text = _parse_duration_sec_and_text(route.get("duration"))
 
-    legs = route.get("legs") or []
-    raw_steps = (legs[0].get("steps") or []) if legs else []
+    transit_options: List[Dict[str, Any]] = []
     steps_out: List[Dict[str, Any]] = []
-    for st in raw_steps[:12]:
-        nav = st.get("navigationInstruction") or {}
-        loc_vals = st.get("localizedValues") or {}
-        instr = str(nav.get("instructions") or "").strip()
-        step_dist = str((loc_vals.get("distance") or {}).get("text") or _format_distance_text(float(st.get("distanceMeters") or 0)))
-        step_dur = str((loc_vals.get("staticDuration") or {}).get("text") or "")
-        transit = st.get("transitDetails")
-        if transit and isinstance(transit, dict):
-            line_info = (transit.get("transitLine") or {})
-            line_name = str(line_info.get("nameShort") or line_info.get("name") or "").strip()
-            stop_det = transit.get("stopDetails") or {}
-            dep_stop = str((stop_det.get("departureStop") or {}).get("name") or "").strip()
-            arr_stop = str((stop_det.get("arrivalStop") or {}).get("name") or "").strip()
-            if line_name or dep_stop or arr_stop:
-                t_note = f"{line_name}: {dep_stop} -> {arr_stop}".strip(": ")
-                instr = f"{instr} ({t_note})" if instr else t_note
-        if instr:
-            steps_out.append({
-                "instruction": instr,
-                "distance": step_dist,
-                "duration": step_dur,
-            })
+
+    if mode == "TRANSIT":
+        seen_sigs: set = set()
+        for rt in routes:
+            parsed_opt = _extract_transit_route_option(rt, len(transit_options) + 1)
+            sig = tuple(
+                (tl.get("lineNumber"), tl.get("boardingStop"), tl.get("boardingTime"), tl.get("alightingStop"))
+                for tl in (parsed_opt.get("transitLegs") or [])
+            )
+            if sig and sig in seen_sigs:
+                continue
+            if sig:
+                seen_sigs.add(sig)
+            transit_options.append(parsed_opt)
+            if len(transit_options) >= 5:
+                break
+        if transit_options:
+            steps_out = list(transit_options[0].get("steps") or [])
+    else:
+        legs = route.get("legs") or []
+        raw_steps = (legs[0].get("steps") or []) if legs else []
+        for st in raw_steps[:12]:
+            nav = st.get("navigationInstruction") or {}
+            loc_vals = st.get("localizedValues") or {}
+            instr = str(nav.get("instructions") or "").strip()
+            step_dist = str((loc_vals.get("distance") or {}).get("text") or _format_distance_text(float(st.get("distanceMeters") or 0)))
+            step_dur = str((loc_vals.get("staticDuration") or {}).get("text") or "")
+            if instr:
+                steps_out.append({
+                    "instruction": instr,
+                    "distance": step_dist,
+                    "duration": step_dur,
+                })
 
     o_param = (
         f"{origin_point['latitude']},{origin_point['longitude']}"
@@ -2636,7 +2795,7 @@ def _compute_routes_google(
         f"&travelmode={url_mode}"
     )
 
-    return {
+    out_payload: Dict[str, Any] = {
         "success": True,
         "travelMode": mode,
         "origin": origin_point.get("formattedAddress") or origin_point.get("displayName"),
@@ -2646,10 +2805,18 @@ def _compute_routes_google(
         "totalDistance": _format_distance_text(float(dist_m)),
         "durationSeconds": dur_sec,
         "totalDuration": dur_text,
-        "totalStepsCount": len(raw_steps),
         "steps": steps_out,
         "googleMapsDirectionsUrl": maps_dir_url,
     }
+    if mode == "TRANSIT":
+        out_payload["transitPreference"] = allowed_transit or "ALL"
+        out_payload["transitOptionsCount"] = len(transit_options)
+        out_payload["transitOptions"] = transit_options
+        out_payload["scheduleNote"] = (
+            "Bus/metro timings shown are scheduled departures via Google Transit "
+            "(live DTC vehicle GPS tracking will activate once Delhi OTD API approval arrives)."
+        )
+    return out_payload
 
 
 def _reverse_geocode_coords(lat: float, lng: float) -> Dict[str, Any]:
@@ -3727,15 +3894,31 @@ def extract_structured_tool_payload(tool_name: str, payload: Dict[str, Any]) -> 
     elif tool_name in ("get_directions", "navigateGoogleMapsRoute", "getGoogleMapsDirections"):
         tot_d = str(payload.get("totalDistance") or "")
         tot_t = str(payload.get("totalDuration") or "")
-        summary = f"रास्ता: {tot_d} ({tot_t})" if (tot_d or tot_t) else "नेविगेशन रूट तैयार"
-        for st in (payload.get("steps") or [])[:4]:
-            if isinstance(st, dict):
-                items.append({
-                    "title": str(st.get("instruction") or "")[:75],
-                    "subtitle": f"{st.get('distance', '')} {st.get('duration', '')}".strip(),
-                    "badge": str(payload.get("travelMode") or "DRIVE")[:10],
-                    "timestamp": "",
-                })
+        t_opts = payload.get("transitOptions") or []
+        if t_opts and isinstance(t_opts, list):
+            first_legs = (t_opts[0] or {}).get("transitLegs") or []
+            bus_nums = ", ".join(str(lg.get("lineNumber") or lg.get("vehicleLabel") or "") for lg in first_legs if isinstance(lg, dict) and (lg.get("lineNumber") or lg.get("vehicleLabel")))
+            summary = f"ट्रांज़िट ({bus_nums}): {tot_d} ({tot_t})" if bus_nums else f"ट्रांज़िट रूट: {tot_d} ({tot_t})"
+            for opt in t_opts[:4]:
+                if isinstance(opt, dict):
+                    legs_o = opt.get("transitLegs") or []
+                    b_label = " → ".join(str(lg.get("lineNumber") or lg.get("vehicleLabel") or "Bus") for lg in legs_o if isinstance(lg, dict)) or "Transit"
+                    items.append({
+                        "title": f"{b_label} • {opt.get('totalDuration', '')}".strip(" •"),
+                        "subtitle": str(opt.get("summaryText") or "")[:120],
+                        "badge": str(payload.get("transitPreference") or "TRANSIT")[:10],
+                        "timestamp": "",
+                    })
+        else:
+            summary = f"रास्ता: {tot_d} ({tot_t})" if (tot_d or tot_t) else "नेविगेशन रूट तैयार"
+            for st in (payload.get("steps") or [])[:4]:
+                if isinstance(st, dict):
+                    items.append({
+                        "title": str(st.get("instruction") or "")[:75],
+                        "subtitle": f"{st.get('distance', '')} {st.get('duration', '')}".strip(),
+                        "badge": str(payload.get("travelMode") or "DRIVE")[:10],
+                        "timestamp": "",
+                    })
     else:
         summary = str(payload.get("message") or payload.get("results") or payload.get("status") or "कार्रवाई पूर्ण हुई")[:120]
 
@@ -4445,6 +4628,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "    - NEW USERS — ONE STEP AT A TIME: Never dump everything at once. (1) Ask travel mode ('पैदल, बाइक/स्कूटी, या गाड़ी?') and if they have a smartphone ('क्या आपके पास अभी स्मार्टफोन है?'). If NO smartphone, do NOT mention links—guide purely verbally via 'get_directions'. (2) If YES smartphone, explain simply and ask channel: 'मैं आपको एक छोटा लाइव लोकेशन लिंक भेज सकता हूँ—उस पर टैप करके Location Allow कीजिएगा। बताइए, WhatsApp पर भेज दूँ या पहले SMS पर?' (3) Save their smartphone/channel/travel_mode preference via 'remember_caller_memory' so future calls remember it!\n"
                 "    - SMART EXPIRY & VERIFIED HOME PIN: In 'send_location_capture_link', set 'expires_in_minutes' intelligently: 15–30 min if nearby, 60–180 min if today, or 4320–5760 min (3–4 days, max 10080) if arriving in 3–4 days. Aman Ji's verified home/office (anshuka.in) is B-3/29, Gali No. 3, B-Block, Shahbad Dairy, Delhi 110042 (destination='28.7426852,77.0947874'). Never suggest Instagram for urgent call navigation.\n"
                 "    - EXPRESSIVE & CLEAR GUIDANCE: Confirm where they are standing right now, give crisp left/right/straight turns with real landmarks and meters/minutes from the tool output (never invent landmarks/parking, and never repeat sentences twice).\n"
+                "    - PUBLIC TRANSPORT / DTC BUS & METRO NAVIGATION ('get_directions' with travel_mode='TRANSIT'): Whenever Aman Ji or a caller asks for DTC bus, city bus, or metro from their live location (or a given stop/place) to a destination, call 'get_directions' with travel_mode='TRANSIT' and transit_mode='BUS' (for DTC/bus) or 'SUBWAY' (for metro) or omit transit_mode for combined options. Clearly speak: (1) nearest boarding stop & walk distance from where they stand, (2) upcoming bus/metro numbers, direction headsign & scheduled departure times from 'transitOptions', (3) any transfer stop, and (4) number of stops & exact alighting stop where they must get off! Mention honestly that times are DTC/Google Transit scheduled times (until live OTD bus GPS is connected).\n"
                 "  * MULTI-CHANNEL MESSAGING PERMISSION ON LIVE CALLS (WhatsApp / Facebook / Instagram / SMS): You have FULL permission during live calls to check and send messages on WhatsApp ('get_whatsapp_messages', 'send_whatsapp_reply'), Facebook ('get_facebook_updates', 'reply_facebook_comment', 'send_facebook_dm'), Instagram ('get_instagram_updates', 'reply_instagram_comment', 'send_instagram_dm'), and SMS ('send_sms', 'send_location_capture_link'). Always take a moment to think, wait for the tool execution result before confirming 'भेज दिया गया है', and if a Meta/WhatsApp 24-hour window error occurs, inform the caller honestly and offer SMS ('send_sms') immediately!\n"
                 "- SELF-DISCIPLINE, LOGIC, APPLICANT & CONTINUOUS SELF-LEARNING RULE (अनुशासन, तर्क व निरंतर आत्म-सुधार):\n"
                 "  * Learn from every mistake & correction: if a caller or applicant points out an error (wrong name, wrong turn/mode, unclear answer), acknowledge it gracefully with discipline, fix it logically right away, and save the correction via 'remember_caller_memory' (fact_key='self_correction_lesson' or preference/like/dislike) so the entire infrastructure never repeats that mistake.\n"
@@ -4512,7 +4696,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "  * YouTube Channel & Comments: call 'get_youtube_updates' (checks video visibility private/unlisted/public and recent comments), 'reply_youtube_comment' (posts reply directly), and 'set_youtube_video_privacy' (publishes videos to 'public').\n"
                 "  * Google Contacts & Drive Memory: call 'sync_google_contacts' to refresh caller-ID contacts from Google Contacts, and call 'search_drive_knowledge' whenever Aman asks about documents, files, or background details indexed from Google Drive.\n"
                 "  * Rooted SIM Call Summaries & Voice Recordings (Jio or ANY rooted SIM): call 'get_rooted_call_summaries' whenever Aman asks what calls Rahu attended or asks for call summaries/recordings.\n"
-                "  * Live Location, Travel, Nearby Places & Turn-by-Turn Navigation: call 'get_live_location' for Aman's live GPS & movement summary, 'analyze_owner_location_patterns' for Home/Office zones, 'search_nearby_places' for nearby hospitals/pharmacies/ATMs/metro/markets around Aman or a given place, and 'get_directions' for real Google Maps distance, traffic ETA, and turn-by-turn routes.\n"
+                "  * Live Location, Travel, Nearby Places & Turn-by-Turn / DTC Bus Navigation: call 'get_live_location' for Aman's live GPS & movement summary, 'analyze_owner_location_patterns' for Home/Office zones, 'search_nearby_places' for nearby hospitals/pharmacies/ATMs/metro/markets around Aman or a given place, and 'get_directions' for real Google Maps routes (including travel_mode='TRANSIT', transit_mode='BUS' for DTC bus numbers, boarding stop, scheduled arrival/departure times, stop count, and exact alighting stop from Aman's live GPS).\n"
                 "  * SutraDev Headless Coding Engine (UI-less conversational engineering): call 'sutradev_get_status', 'sutradev_execute_tool' (read_file / apply_patch / run_shell with automatic pre-write checkpoints), 'sutradev_verify_build', or 'sutradev_rollback_checkpoint' whenever Aman asks to inspect code, build/fix features, verify tests, or roll back changes.\n"
                 "  * Voice Switching ('switch_voice'): Your default voice is Male ('Puck'). Whenever Master Aman or a caller asks you to change/switch your voice (e.g., 'आवाज़ बदलो', 'दूसरी मेल वॉइस में बोलो', 'फीमेल वॉइस में बोलो', 'heavy/deep voice रखो', 'Charon/Fenrir/Orus/Aoede वॉइस लगाओ'), IMMEDIATELY call 'switch_voice'.\n"
                 "  * Scheduled Callbacks / Timers (1 hour, 2 hours, etc.) & Calling Aman's Secondary Number: call 'schedule_recall' (supports delivery_mode='in_app' or 'cellular_sim' + target_phone) OR 'call_owner_phone' for an immediate SIM call to Aman's alternate number.\n"
@@ -4750,14 +4934,15 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
             ),
             types.FunctionDeclaration(
                 name="get_directions",
-                description="Calculates real Google Maps turn-by-turn navigation directions, total distance, traffic-aware duration, and Google Maps link from an origin (caller's stated place/coordinates or Aman's live GPS if omitted) to a destination.",
+                description="Calculates real Google Maps turn-by-turn navigation directions, DTC bus / Metro transit options (boarding stop, upcoming bus numbers & scheduled times, stop count, and exact alighting stop), total distance, traffic-aware duration, and Google Maps link from an origin (caller's stated place/coordinates or Aman's live GPS if omitted) to a destination.",
                 behavior="NON_BLOCKING",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
                         "destination": {"type": "STRING", "description": "Destination place name, landmark, address, or 'lat,lng' coordinates"},
                         "origin": {"type": "STRING", "description": "Optional starting place name, address, or 'lat,lng' coordinates. Omit to start from Aman's live phone GPS."},
-                        "travel_mode": {"type": "STRING", "description": "'DRIVE' (default), 'TWO_WHEELER', 'WALK', 'TRANSIT' (metro/bus), or 'BICYCLE'"},
+                        "travel_mode": {"type": "STRING", "description": "'DRIVE' (default), 'TWO_WHEELER', 'WALK', 'TRANSIT' (use for DTC bus / metro / public transport), or 'BICYCLE'"},
+                        "transit_mode": {"type": "STRING", "description": "Optional when travel_mode='TRANSIT': 'BUS' (for DTC/city buses only), 'SUBWAY' (for Metro only), 'RAIL', or omit for all public transit"},
                         "language": {"type": "STRING", "description": "'hi' (default Hindi instructions) or 'en' (English)"}
                     },
                     "required": ["destination"]
@@ -5987,6 +6172,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 dest_raw = str(c_args.get("destination") or "").strip()
                                                 orig_raw = str(c_args.get("origin") or "").strip()
                                                 t_mode = str(c_args.get("travel_mode") or c_args.get("travelMode") or "DRIVE").strip()
+                                                tr_mode = str(c_args.get("transit_mode") or c_args.get("transitMode") or "").strip()
                                                 lang_pref = str(c_args.get("language") or "hi").strip()
                                                 if not dest_raw:
                                                     tool_payload = {"success": False, "error": "Destination is required for directions."}
@@ -6069,6 +6255,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                             dest_pt,
                                                             t_mode,
                                                             lang_pref,
+                                                            tr_mode,
                                                         )
                                             elif c_name == "search_google_contacts":
                                                 q_c = str(c_args.get("query") or "").strip()
