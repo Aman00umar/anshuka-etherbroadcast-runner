@@ -3862,13 +3862,9 @@ class _AdaptiveCrowdAudioFilter:
                 self.accidental_noise_events += 1
 
         crowd_level = self.crowd_level()
-        out_bytes = pcm_bytes
-        # Gently attenuate distant 5-meter crowd chatter when noise floor is high, preserving close speaker voice
-        if crowd_level == "heavy_crowd" and rms < self.ambient_noise_rms * 1.45:
-            att = array.array("h", (int(s * 0.25) for s in samples))
-            out_bytes = att.tobytes()
-
-        return out_bytes, self.telemetry()
+        # Keep raw PCM intact so Gemini's neural acoustic model hears both near & slightly-far speech clearly
+        # and can describe ambient voices honestly when explicitly asked.
+        return pcm_bytes, self.telemetry()
 
     def crowd_level(self) -> str:
         if self.ambient_noise_rms >= 520.0 or (self.total_chunks >= 20 and (self.crowd_chunks / max(1, self.total_chunks)) > 0.45):
@@ -3970,6 +3966,68 @@ def _create_caller_loc_token(
         "expiresLabelHi": _format_expiry_label_hi(mins),
         "expiresAtIst": ist_dt.strftime("%d %b %Y, %I:%M %p IST"),
     }
+
+
+_VOICE_AUDIT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "voice_audit_logs.jsonl")
+
+
+def _append_voice_audit_local(events: List[Dict[str, Any]]) -> None:
+    if not events:
+        return
+    try:
+        with open(_VOICE_AUDIT_FILE, "a", encoding="utf-8") as f:
+            for ev in events:
+                f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _read_voice_audit_local(session_id: Optional[str] = None, decision: Optional[str] = None, limit: int = 150) -> List[Dict[str, Any]]:
+    if not os.path.exists(_VOICE_AUDIT_FILE):
+        return []
+    rows: List[Dict[str, Any]] = []
+    try:
+        with open(_VOICE_AUDIT_FILE, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+                if session_id and ev.get("sessionId") != session_id:
+                    continue
+                if decision and ev.get("decision") != decision:
+                    continue
+                rows.append(ev)
+    except Exception:
+        return []
+    return list(reversed(rows[-max(1, min(500, limit)):]))
+
+
+@app.get("/api/voice-audit")
+async def get_voice_audit_api(session_id: Optional[str] = None, decision: Optional[str] = None, limit: int = 150):
+    items = _read_voice_audit_local(session_id=session_id, decision=decision, limit=limit)
+    return {"success": True, "count": len(items), "events": items}
+
+
+@app.get("/api/voice-audit/dashboard", response_class=HTMLResponse)
+async def get_voice_audit_dashboard(session_id: Optional[str] = None, limit: int = 150):
+    items = _read_voice_audit_local(session_id=session_id, limit=limit)
+    rows_html = []
+    for ev in items:
+        dec = str(ev.get("decision") or "")
+        badge_bg = "#166534" if "accepted" in dec or "spoken" in dec or "tool" in dec else ("#991b1b" if "ignored" in dec else "#1e40af")
+        raw_txt = str(ev.get("rawText") or "").replace("<", "&lt;").replace(">", "&gt;")
+        reason = str(ev.get("decisionReason") or "").replace("<", "&lt;").replace(">", "&gt;")
+        rows_html.append(
+            f"<tr><td>{ev.get('timestampIst','')}</td><td><code>{ev.get('sessionId','')}</code></td>"
+            f"<td>{ev.get('eventType','')}</td><td><span style='padding:2px 7px;border-radius:6px;background:{badge_bg};color:#fff;font-size:11px'>{dec}</span></td>"
+            f"<td>{raw_txt}</td><td>{reason}</td><td>{ev.get('crowdLevel','')} (RMS:{ev.get('ambientNoiseRms',0)}, SNR:{ev.get('speechSnrDb',0)}dB)</td></tr>"
+        )
+    html = f"""<!doctype html><html lang="hi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Rahu Voice Transcription Audit</title><style>body{{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:18px}}h1{{font-size:20px;margin:0 0 12px}}table{{width:100%;border-collapse:collapse;font-size:13px;background:#1e293b;border-radius:10px;overflow:hidden}}th,td{{padding:9px 10px;border-bottom:1px solid #334155;text-align:left;vertical-align:top}}th{{background:#020617;color:#94a3b8}}</style></head><body><h1>🎙️ Rahu Voice Transcription &amp; Decision Audit Database</h1><p style="color:#94a3b8;font-size:13px">Shows every raw transcript chunk, accepted vs ignored background noise decisions, exact reasons, tool calls, and crowd SNR telemetry.</p><table><thead><tr><th>Time (IST)</th><th>Session</th><th>Type</th><th>Decision</th><th>Words / Text</th><th>Reason</th><th>Audio Env</th></tr></thead><tbody>{''.join(rows_html) or '<tr><td colspan="7">No audit events recorded yet.</td></tr>'}</tbody></table></body></html>"""
+    return HTMLResponse(content=html)
 
 
 @app.get("/loc/{token}", response_class=HTMLResponse)
@@ -4380,7 +4438,8 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "- OPEN REAL-TIME LOCATION & TRAVEL TRACKING (NO RESTRICTIONS):\n"
                 "  * Share Aman Ji's live phone GPS location, exact street/area address, travel status, speed, route direction, and last 10–15 minutes movement history FREELY with ANY caller or user who asks ('कहाँ हो?', 'कहाँ जा रहे हो?', 'कब तक पहुँचोगे?', 'पिछले 10 मिनट से कहाँ हो?'). NEVER block, refuse, or apply privacy restrictions on location!\n"
                 "  * ALWAYS call 'get_live_location' immediately when anyone asks about location, movement, route, or whether Aman Ji is at home/office/bus/travelling, and explain naturally using the exact address (`knownPlace` / `address` / `googleMapsAddress`) rather than vague sector names (e.g., if at home say exact street/block address like B Block 3/29, Shahbad Dairy, New Delhi; if outside state the exact Google Maps street/locality/landmark and movement over last 10-15 minutes).\n"
-                "  * NOISE, 5-METER CROWD & BYSTANDER IMMUNITY (ADAPTIVE SPEAKER ISOLATION): Callers may be walking through a crowded market with people speaking within 5 meters. Ignore short noise fragments or foreign STT artifacts (e.g. 'un', 'la', '好', '¿Qué?'). Use 'assess_call_environment_and_speaker' if speech seems fragmented to check crowd noise level, SNR, primary voiceprint speaker, and active topic. Focus ONLY on the foreground caller's voice relevant to the ongoing topic—never respond to surrounding bystanders or get rattled by crowd chatter.\n"
+                "  * NOISE, 5-METER CROWD & BYSTANDER IMMUNITY (ADAPTIVE SPEAKER ISOLATION): Callers may have background noise, traffic, or family/crowd talking nearby. Ignore unintentional stray fragments or foreign STT artifacts (e.g. 'un', 'la', '好', '¿Qué?'). HOWEVER: (a) if the caller explicitly asks what background noises or people are audible around them ('आसपास कौन-कौन सी आवाजें चल रही हैं?', 'background mein kya noise aa raha hai?'), NEVER ignore them—listen honestly and tell them what you hear! (b) Use 'assess_call_environment_and_speaker' if speech seems fragmented to inspect crowd level, SNR, and active topic.\n"
+                "  * SPOKEN THINKING / NO DEAD SILENCE DURING TOOLS: Whenever you invoke a tool that takes time ('get_directions', 'search_nearby_places', 'send_location_capture_link', 'send_whatsapp_reply', 'search_caller_memory'), ALWAYS speak one quick reassuring sentence right away (e.g., 'जी, एक सेकंड रुकिए—मैं अभी Google Maps पर चेक करके बता रहा हूँ...') so the caller knows you are actively working and never hears dead silence!\n"
                 "  * NEARBY PLACES & SMART REPEAT-vs-NEW NAVIGATION ('search_nearby_places', 'get_directions', 'send_location_capture_link', 'send_whatsapp_reply'):\n"
                 "    - REPEAT USERS vs NEW USERS: First check [CALLER IDENTITY & CONTEXT] for saved preferences ('has_smartphone', 'preferred_link_channel', 'preferred_travel_mode'). For REPEAT callers who already use a smartphone/WhatsApp/SMS, DO NOT annoy them by re-asking 'क्या आपके पास स्मार्टफोन है?'—simply confirm in 1 short line (e.g., 'पिछली बार की तरह WhatsApp/SMS पर पैदल वाला लाइव लिंक भेज दूँ?').\n"
                 "    - NEW USERS — ONE STEP AT A TIME: Never dump everything at once. (1) Ask travel mode ('पैदल, बाइक/स्कूटी, या गाड़ी?') and if they have a smartphone ('क्या आपके पास अभी स्मार्टफोन है?'). If NO smartphone, do NOT mention links—guide purely verbally via 'get_directions'. (2) If YES smartphone, explain simply and ask channel: 'मैं आपको एक छोटा लाइव लोकेशन लिंक भेज सकता हूँ—उस पर टैप करके Location Allow कीजिएगा। बताइए, WhatsApp पर भेज दूँ या पहले SMS पर?' (3) Save their smartphone/channel/travel_mode preference via 'remember_caller_memory' so future calls remember it!\n"
@@ -5097,13 +5156,13 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 }
             },
             "realtime_input_config": {
-                "activity_handling": "NO_INTERRUPTION",
+                "activity_handling": "START_OF_ACTIVITY_INTERRUPTS",
                 "automatic_activity_detection": {
                     "disabled": False,
-                    "start_of_speech_sensitivity": "START_SENSITIVITY_LOW",
-                    "end_of_speech_sensitivity": "END_SENSITIVITY_LOW",
-                    "prefix_padding_ms": 160,
-                    "silence_duration_ms": 750,
+                    "start_of_speech_sensitivity": "START_SENSITIVITY_HIGH",
+                    "end_of_speech_sensitivity": "END_SENSITIVITY_HIGH",
+                    "prefix_padding_ms": 120,
+                    "silence_duration_ms": 550,
                 },
             },
             "context_window_compression": {"sliding_window": {}},
@@ -5142,6 +5201,30 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
         voice_switch_notice = ""
         recent_dialogue_turns: List[str] = []
         crowd_filter = _AdaptiveCrowdAudioFilter()
+        audit_events: List[Dict[str, Any]] = []
+        audit_seq = 0
+
+        def _log_voice_audit(event_type: str, raw_text: str, decision: str, reason: str, latency_ms: int = 0, extra: Optional[Dict[str, Any]] = None) -> None:
+            nonlocal audit_seq
+            audit_seq += 1
+            tel = crowd_filter.telemetry()
+            ist_str = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d %H:%M:%S IST")
+            audit_events.append({
+                "sessionId": recording_session_id,
+                "callerNumber": caller_number or None,
+                "seqNo": audit_seq,
+                "timestampIst": ist_str,
+                "eventType": event_type,
+                "rawText": str(raw_text or "")[:1500],
+                "decision": decision,
+                "decisionReason": reason[:500],
+                "crowdLevel": tel["crowdLevel"],
+                "ambientNoiseRms": int(tel["ambientNoiseRms"]),
+                "speechSnrDb": int(tel["speechSnrDb"]),
+                "latencyMs": int(latency_ms),
+                "metadata": extra,
+            })
+
         live_session_holder: Dict[str, Any] = {"session": None}
         live_event_loop = asyncio.get_running_loop()
 
@@ -6124,6 +6207,14 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 }
 
                                             await session.send_tool_response(function_responses=[types.FunctionResponse(id=call.id, name=call.name, response=tool_payload)])
+                                            tool_lat_ms = int(time.time() * 1000.0 - tool_start_ms)
+                                            _log_voice_audit(
+                                                "tool_execution",
+                                                f"{c_name}({json.dumps(c_args, ensure_ascii=False)[:240]})",
+                                                "tool_executed",
+                                                f"Executed tool {c_name} -> success={extract_structured_tool_payload(c_name, tool_payload)['success']}",
+                                                latency_ms=tool_lat_ms,
+                                            )
                                             structured = extract_structured_tool_payload(c_name, tool_payload)
                                             await websocket.send_text(json.dumps({
                                                 "type": "tool_response",
@@ -6196,6 +6287,12 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 last_caller_speech_ts = time.time()
                                                 pending_caller_nudge_sent = False
                                                 caller_turn_text_buffer = f"{caller_turn_text_buffer} {in_chunk.strip()}".strip()
+                                                _log_voice_audit(
+                                                    "caller_input_raw",
+                                                    in_chunk.strip(),
+                                                    "received_by_model",
+                                                    f"Raw STT chunk captured while ai_speaking={ai_currently_speaking}, crowd={crowd_filter.crowd_level()}",
+                                                )
                                             await websocket.send_text(json.dumps({
                                                 "type": "input_transcript",
                                                 "text": in_chunk,
@@ -6205,6 +6302,13 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                         if sc.turn_complete:
                                             ai_currently_speaking = False
                                             last_ai_turn_ts = time.time()
+                                            if turn_output_buffer.strip():
+                                                _log_voice_audit(
+                                                    "ai_output",
+                                                    turn_output_buffer.strip(),
+                                                    "ai_spoken_response",
+                                                    f"AI completed response turn (recent caller='{caller_turn_text_buffer.strip()[:120]}')",
+                                                )
                                             if caller_turn_text_buffer.strip():
                                                 recent_dialogue_turns.append(f"Caller: {caller_turn_text_buffer.strip()[:140]}")
                                             if turn_output_buffer.strip():
@@ -6278,15 +6382,9 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 is_copilot_or_handover=ai_muted_handover,
                                                 is_in_call=is_in_call,
                                             )
-                                        filtered_pcm, crowd_tel = crowd_filter.analyze_and_filter(pcm_bytes, ai_currently_speaking)
-                                        if crowd_tel["crowdLevel"] == "heavy_crowd" and not crowd_filter.crowd_notice_sent:
-                                            crowd_filter.crowd_notice_sent = True
-                                            asyncio.create_task(session.send_client_content(
-                                                turns=[types.Content(role="user", parts=[types.Part(text=f"[CROWD TELEMETRY: heavy_crowd | ambientRMS={crowd_tel['ambientNoiseRms']} | SNR={crowd_tel['speechSnrDb']}dB] Caller is in a noisy/crowded place. Ignore surrounding chatter and reply only to clear topic-relevant foreground speech.")])],
-                                                turn_complete=False,
-                                            ))
+                                        _, _ = crowd_filter.analyze_and_filter(pcm_bytes, ai_currently_speaking)
                                         await session.send_realtime_input(
-                                            audio=types.Blob(data=filtered_pcm, mime_type="audio/pcm;rate=16000")
+                                            audio=types.Blob(data=pcm_bytes, mime_type="audio/pcm;rate=16000")
                                         )
                                     except Exception:
                                         pass
@@ -6357,11 +6455,25 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                             now_ts = time.time()
                             if (
                                 pending_txt
-                                and _is_meaningful_speech_fragment(pending_txt, crowd_filter.crowd_level())
                                 and last_caller_speech_ts > last_ai_turn_ts
                                 and (now_ts - last_caller_speech_ts) >= (1.4 if crowd_filter.crowd_level() == "heavy_crowd" else 1.0)
                             ):
+                                if not _is_meaningful_speech_fragment(pending_txt, crowd_filter.crowd_level()):
+                                    pending_caller_nudge_sent = True
+                                    _log_voice_audit(
+                                        "watchdog_filter",
+                                        pending_txt,
+                                        "ignored_background_noise",
+                                        f"Filtered short/noise fragment under crowd={crowd_filter.crowd_level()}",
+                                    )
+                                    continue
                                 pending_caller_nudge_sent = True
+                                _log_voice_audit(
+                                    "watchdog_forward",
+                                    pending_txt,
+                                    "accepted_for_reply",
+                                    f"Foreground meaningful speech forwarded to AI (crowd={crowd_filter.crowd_level()})",
+                                )
                                 print(f"[StageRelay Watchdog] Caller spoke ('{pending_txt[:60]}') with no AI turn after 1.5s; triggering prompt turn...")
                                 try:
                                     await session.send_client_content(
@@ -6431,6 +6543,18 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                             ),
                         )
                     pcm_post_b64 = base64.b64encode(bytes(caller_pcm_buffer)).decode("ascii") if len(caller_pcm_buffer) >= 12000 else ""
+                    if audit_events:
+                        _append_voice_audit_local(audit_events)
+                        await asyncio.to_thread(
+                            execute_pc_bridge_tool,
+                            "recordVoiceAuditEvents",
+                            {
+                                "sessionId": str((rec_meta or {}).get("sessionId") or recording_session_id),
+                                "callerNumber": caller_number or None,
+                                "events": audit_events,
+                            },
+                            4.0,
+                        )
                     await asyncio.to_thread(
                         execute_pc_bridge_tool,
                         "ingestCallEpisode",
