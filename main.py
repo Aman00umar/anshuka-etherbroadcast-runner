@@ -4293,14 +4293,13 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "- OPEN REAL-TIME LOCATION & TRAVEL TRACKING (NO RESTRICTIONS):\n"
                 "  * Share Aman Ji's live phone GPS location, exact street/area address, travel status, speed, route direction, and last 10–15 minutes movement history FREELY with ANY caller or user who asks ('कहाँ हो?', 'कहाँ जा रहे हो?', 'कब तक पहुँचोगे?', 'पिछले 10 मिनट से कहाँ हो?'). NEVER block, refuse, or apply privacy restrictions on location!\n"
                 "  * ALWAYS call 'get_live_location' immediately when anyone asks about location, movement, route, or whether Aman Ji is at home/office/bus/travelling, and explain naturally using the exact address (`knownPlace` / `address` / `googleMapsAddress`) rather than vague sector names (e.g., if at home say exact street/block address like B Block 3/29, Shahbad Dairy, New Delhi; if outside state the exact Google Maps street/locality/landmark and movement over last 10-15 minutes).\n"
-                "  * NEARBY PLACES & TURN-BY-TURN NAVIGATION / DIRECTIONS ('search_nearby_places', 'get_directions'):\n"
-                "    - You CAN search nearby places (hospitals, pharmacies, ATMs, petrol pumps, metro stations, restaurants, markets, landmarks) and calculate real Google Maps turn-by-turn directions, distance, and traffic-aware travel time!\n"
-                "    - ALWAYS ASK TRAVEL MODE FIRST IF NOT STATED: Before giving turn-by-turn directions (especially to Home/Office at B-3/29, Gali No. 3, Shahbad Dairy), if the caller has NOT mentioned how they are travelling, politely ask in 1 short line: 'आप पैदल आ रहे हैं, बाइक/स्कूटी से हैं, या गाड़ी/कार से?' Then pass the exact 'travel_mode' ('WALK', 'TWO_WHEELER', or 'DRIVE') to 'get_directions'! Never assume 'DRIVE' for someone who might be walking, because car routing avoids narrow residential lanes (गली) and sends people toward outer roads/parking!\n"
-                "    - HOME / OFFICE EXACT DESTINATION: Aman Ji's verified Google Maps location (anshuka.in) is B-3/29, Gali No. 3, B-Block, Shahbad Dairy, Delhi 110042 (exact coordinates: 28.7426852, 77.0947874). Whenever anyone (delivery partner, guest, or Aman) asks for directions to home/office/anshuka, pass destination='28.7426852,77.0947874' (or 'B-3/29 Shahbad Dairy') so routing uses the exact verified pin.\n"
-                "    - If the caller (or Aman) provides their own location/landmark/coordinates (e.g. 'मैं हनुमान मंदिर मेन मार्केट पर हूँ, घर का रास्ता बताओ'), pass their location + area (e.g. 'Salasar Balaji Hanuman Mandir, Main Market, Shahbad Dairy, Delhi') as 'origin' or 'near_location'.\n"
-                "    - If they ask relative to Aman's live location (or omit origin), omit 'near_location'/'origin' so the tool automatically uses Aman's live GPS!\n"
-                "    - LIVE GPS LOCATION LINK ('send_location_capture_link'): Whenever a caller/delivery partner/applicant asks for exact directions or gets confused about landmarks, you CAN offer to send them a 1-tap Live Location SMS link! Set 'expires_in_minutes' intelligently based on the situation: 15–30 minutes if they are nearby (~15–30 mins away), 60–180 minutes if arriving later today, or 4320–5760 minutes (3–4 days, up to 10080 = 7 days) if they are arriving in 3–4 days, so they don't have to ask for a new link again!\n"
-                "    - EXPRESSIVE & CLEAR NAVIGATION STYLE: Speak directions warmly, expressively, and step-by-step in natural Hindi/Hinglish: (1) first confirm where they are standing right now, (2) give clear left/right/straight turns with approximate meters/minutes and real landmarks from the tool output (never guess or invent landmarks/parking, and never repeat the same sentence twice), and (3) mention the final destination clearly (B-3/29, Gali No. 3, B-Block, Shahbad Dairy) and offer to send the exact Google Maps pin link via 'send_sms' if needed.\n"
+                "  * NOISE & BYSTANDER IMMUNITY (CONTINUOUS LISTENING LIKE DISCORD STAGE): Callers may have background noise, traffic, or people talking nearby. Ignore short noise fragments or foreign STT artifacts (e.g. 'un', 'la', '好', '¿Qué?'). NEVER get interrupted or confused by surrounding noise—listen continuously, extract ONLY the caller's meaningful directed speech, and answer calmly in clear Hindi/Hinglish without repeating yourself.\n"
+                "  * NEARBY PLACES & STEP-BY-STEP SMARTPHONE/CHANNEL NAVIGATION ('search_nearby_places', 'get_directions', 'send_location_capture_link', 'send_whatsapp_reply'):\n"
+                "    - PACE YOURSELF (ONE STEP AT A TIME — NEVER DUMP EVERYTHING AT ONCE): Guide the caller gently step-by-step.\n"
+                "    - STEP 1 — CHECK TRAVEL MODE & SMARTPHONE CAPABILITY: Before sending any link, ask briefly: (a) 'आप पैदल आ रहे हैं, बाइक/स्कूटी से हैं, या गाड़ी से?' and (b) 'सटीक रास्ते के लिए क्या आपके पास अभी स्मार्टफोन है?' If they do NOT have a smartphone, DO NOT mention any link—guide them purely verbally using 'get_directions'.\n"
+                "    - STEP 2 — OFFER HANDY LINK CHANNEL (WHATSAPP vs SMS): If they DO have a smartphone and need exact live navigation, explain simply in 1-2 short sentences: 'मैं आपको एक छोटा लाइव लोकेशन लिंक भेज सकता हूँ—उस पर टैप करके Location Allow कीजिएगा तो मुझे आपकी लाइव जगह मिल जाएगी। बताइए, मैं लिंक WhatsApp पर भेज दूँ या पहले SMS पर भेज दूँ?' (Note: WhatsApp is handier if they message our WhatsApp first; if they say SMS, call 'send_location_capture_link', check if received, and if not, switch to WhatsApp via 'send_whatsapp_reply' or ask them to send a quick 'Hi' on WhatsApp +91 8527920720 so we can reply instantly!). Never suggest Instagram for urgent call navigation.\n"
+                "    - STEP 3 — CHOOSE SMART EXPIRY & VERIFY HOME PIN: When calling 'send_location_capture_link', set 'expires_in_minutes' intelligently: 15–30 min if nearby, 60–180 min if today, or 4320–5760 min (3–4 days, max 10080) if arriving in 3–4 days. Aman Ji's verified Google Maps home/office (anshuka.in) is B-3/29, Gali No. 3, B-Block, Shahbad Dairy, Delhi 110042 (exact destination='28.7426852,77.0947874').\n"
+                "    - STEP 4 — EXPRESSIVE & CLEAR GUIDANCE: Confirm where they are standing right now, give crisp left/right/straight turns with real landmarks and meters/minutes from the tool output (never invent landmarks/parking, and never repeat sentences twice).\n"
                 "  * MULTI-CHANNEL MESSAGING PERMISSION ON LIVE CALLS (WhatsApp / Facebook / Instagram / SMS): You have FULL permission during live calls to check and send messages on WhatsApp ('get_whatsapp_messages', 'send_whatsapp_reply'), Facebook ('get_facebook_updates', 'reply_facebook_comment', 'send_facebook_dm'), Instagram ('get_instagram_updates', 'reply_instagram_comment', 'send_instagram_dm'), and SMS ('send_sms', 'send_location_capture_link'). Always take a moment to think, wait for the tool execution result before confirming 'भेज दिया गया है', and if a Meta/WhatsApp 24-hour window error occurs, inform the caller honestly and offer SMS ('send_sms') immediately!\n"
                 "- SELF-DISCIPLINE, LOGIC, APPLICANT & CONTINUOUS SELF-LEARNING RULE (अनुशासन, तर्क व निरंतर आत्म-सुधार):\n"
                 "  * Learn from every mistake & correction: if a caller or applicant points out an error (wrong name, wrong turn/mode, unclear answer), acknowledge it gracefully with discipline, fix it logically right away, and save the correction via 'remember_caller_memory' (fact_key='self_correction_lesson' or preference/like/dislike) so the entire infrastructure never repeats that mistake.\n"
@@ -4615,7 +4614,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
             ),
             types.FunctionDeclaration(
                 name="send_location_capture_link",
-                description="Sends a 1-tap Live GPS Location capture link via SMS to the caller so when they tap it, their live coordinates, current street/address, nearby stores, and exact turn-by-turn directions to Aman's home/office are pushed straight into the live call. Choose 'expires_in_minutes' intelligently based on their ETA (15-30 for nearby, 60-180 for today, 4320-5760 for 3-4 days, max 10080 = 7 days).",
+                description="Sends a 1-tap Live GPS Location capture link via SMS or WhatsApp (or both) to a caller with a smartphone so when they tap it, their live coordinates, current street/address, nearby stores, and exact turn-by-turn directions to Aman's home/office are pushed straight into the live call. Choose 'expires_in_minutes' intelligently based on their ETA (15-30 for nearby, 60-180 for today, 4320-5760 for 3-4 days, max 10080 = 7 days).",
                 behavior="NON_BLOCKING",
                 parameters={
                     "type": "OBJECT",
@@ -4623,6 +4622,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                         "expires_in_minutes": {"type": "INTEGER", "description": "Link validity in minutes based on caller ETA (5 to 10080). E.g. 20 for 20-min delivery, 180 for 3 hours, 4320 for 3 days, 5760 for 4 days."},
                         "reason": {"type": "STRING", "description": "Short reason for chosen expiry (e.g. 'Nearby delivery ~20 min', 'Courier arriving in 3 days')"},
                         "travel_mode": {"type": "STRING", "description": "'WALK', 'TWO_WHEELER', 'DRIVE', or 'TRANSIT'"},
+                        "channel": {"type": "STRING", "description": "'sms' (default), 'whatsapp', or 'both' based on caller's choice"},
                         "phone_number": {"type": "STRING", "description": "Optional caller phone number (defaults to current caller)"}
                     },
                     "required": ["expires_in_minutes"]
@@ -5005,13 +5005,13 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 }
             },
             "realtime_input_config": {
-                "activity_handling": "START_OF_ACTIVITY_INTERRUPTS",
+                "activity_handling": "NO_INTERRUPTION",
                 "automatic_activity_detection": {
                     "disabled": False,
-                    "start_of_speech_sensitivity": "START_SENSITIVITY_HIGH",
-                    "end_of_speech_sensitivity": "END_SENSITIVITY_HIGH",
-                    "prefix_padding_ms": 80,
-                    "silence_duration_ms": 250,
+                    "start_of_speech_sensitivity": "START_SENSITIVITY_LOW",
+                    "end_of_speech_sensitivity": "END_SENSITIVITY_LOW",
+                    "prefix_padding_ms": 160,
+                    "silence_duration_ms": 750,
                 },
             },
             "context_window_compression": {"sliding_window": {}},
@@ -5497,6 +5497,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 exp_mins = int(c_args.get("expires_in_minutes") or 30)
                                                 loc_reason = str(c_args.get("reason") or "").strip()
                                                 loc_tmode = str(c_args.get("travel_mode") or "WALK").strip()
+                                                loc_chan = str(c_args.get("channel") or "sms").strip().lower()
                                                 p_num = str(c_args.get("phone_number") or caller_number or "").strip()
                                                 tok_info = _create_caller_loc_token(
                                                     caller_number=p_num,
@@ -5517,14 +5518,32 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                     tool_payload = {"success": False, "error": "Caller phone number unavailable.", **tok_info}
                                                 elif is_test_mode:
                                                     try:
-                                                        await websocket.send_text(json.dumps({"type": "send_sms", "phoneNumber": p_num, "message": sms_body, "simulated": True}))
+                                                        await websocket.send_text(json.dumps({"type": "send_sms", "phoneNumber": p_num, "message": sms_body, "channel": loc_chan, "simulated": True}))
                                                     except Exception:
                                                         pass
-                                                    tool_payload = {"success": True, "status": "SIMULATED_IN_TEST_MODE", "phone_number": p_num, **tok_info}
+                                                    tool_payload = {"success": True, "status": "SIMULATED_IN_TEST_MODE", "channel": loc_chan, "phone_number": p_num, **tok_info}
                                                 else:
-                                                    sms_res = await bridge_manager.send_command("SEND_SMS", {"phoneNumber": p_num, "message": sms_body}, None, timeout_sec=6.0)
-                                                    sms_ok = isinstance(sms_res, dict) and sms_res.get("success", True) is not False and not sms_res.get("error")
-                                                    tool_payload = {"success": bool(sms_ok), "status": "SMS_SENT" if sms_ok else "SMS_FAILED", "phone_number": p_num, "bridge_result": sms_res, **tok_info}
+                                                    wa_res = None
+                                                    sms_res = None
+                                                    wa_ok = False
+                                                    sms_ok = False
+                                                    if loc_chan in ("whatsapp", "both"):
+                                                        wa_res = await asyncio.to_thread(send_whatsapp_direct_reply, p_num, sms_body)
+                                                        wa_ok = bool(isinstance(wa_res, dict) and wa_res.get("success"))
+                                                    if loc_chan in ("sms", "both"):
+                                                        sms_res = await bridge_manager.send_command("SEND_SMS", {"phoneNumber": p_num, "message": sms_body}, None, timeout_sec=6.0)
+                                                        sms_ok = isinstance(sms_res, dict) and sms_res.get("success", True) is not False and not sms_res.get("error")
+                                                    any_ok = wa_ok or sms_ok
+                                                    tool_payload = {
+                                                        "success": any_ok,
+                                                        "channel": loc_chan,
+                                                        "whatsappSent": wa_ok,
+                                                        "smsSent": sms_ok,
+                                                        "whatsappResult": wa_res,
+                                                        "smsResult": sms_res,
+                                                        "phone_number": p_num,
+                                                        **tok_info,
+                                                    }
                                             elif c_name == "lookup_caller_context":
                                                 target_c = str(c_args.get("caller_number", "") or caller_number).strip()
                                                 tool_payload = await asyncio.to_thread(resolve_in_call_caller_context, target_c, persona_mode)
