@@ -3851,9 +3851,9 @@ class _AdaptiveCrowdAudioFilter:
         self.total_chunks += 1
 
         # Update slow ambient noise floor when audio isn't a loud foreground peak
-        if rms < self.ambient_noise_rms * 2.2:
-            self.ambient_noise_rms = 0.92 * self.ambient_noise_rms + 0.08 * max(60.0, rms)
-        if rms > self.ambient_noise_rms * 1.8:
+        if rms < max(self.ambient_noise_rms * 2.2, self.peak_speech_rms * 0.5):
+            self.ambient_noise_rms = 0.90 * self.ambient_noise_rms + 0.10 * max(60.0, rms)
+        if rms > max(self.ambient_noise_rms * 1.85, 950.0):
             self.peak_speech_rms = 0.85 * self.peak_speech_rms + 0.15 * rms
             self.foreground_chunks += 1
         elif rms > 320.0:
@@ -3871,9 +3871,9 @@ class _AdaptiveCrowdAudioFilter:
         return out_bytes, self.telemetry()
 
     def crowd_level(self) -> str:
-        if self.ambient_noise_rms >= 650.0 or (self.total_chunks >= 25 and (self.crowd_chunks / max(1, self.total_chunks)) > 0.45):
+        if self.ambient_noise_rms >= 520.0 or (self.total_chunks >= 20 and (self.crowd_chunks / max(1, self.total_chunks)) > 0.45):
             return "heavy_crowd"
-        if self.ambient_noise_rms >= 320.0:
+        if self.ambient_noise_rms >= 300.0:
             return "moderate_noise"
         return "quiet"
 
