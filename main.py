@@ -2757,8 +2757,16 @@ def _compute_routes_google(
             if sig:
                 seen_sigs.add(sig)
             transit_options.append(parsed_opt)
-            if len(transit_options) >= 5:
+            if len(transit_options) >= 8:
                 break
+        if allowed_transit == "BUS" and transit_options:
+            def _is_dtc_opt(opt: Dict[str, Any]) -> int:
+                agencies = " ".join(str(lg.get("agency") or "") for lg in (opt.get("transitLegs") or [])).lower()
+                return 0 if ("dtc" in agencies or "दिल्ली परिवहन" in agencies or "delhi transport" in agencies) else 1
+            transit_options.sort(key=lambda o: (_is_dtc_opt(o), o.get("transfersCount", 0)))
+            for idx_o, opt_item in enumerate(transit_options[:5], start=1):
+                opt_item["optionNumber"] = idx_o
+        transit_options = transit_options[:5]
         if transit_options:
             steps_out = list(transit_options[0].get("steps") or [])
     else:
@@ -5389,6 +5397,57 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
         audit_events: List[Dict[str, Any]] = []
         audit_seq = 0
 
+        async def _resolve_owner_gps_point() -> Optional[Dict[str, Any]]:
+            try:
+                cmd_loc = await bridge_manager.send_command("GET_LOCATION", {}, None, timeout_sec=1.5)
+                if isinstance(cmd_loc, dict):
+                    lat_v = cmd_loc.get("latitude") or (cmd_loc.get("location") or {}).get("latitude")
+                    lng_v = cmd_loc.get("longitude") or (cmd_loc.get("location") or {}).get("longitude")
+                    spd_v = cmd_loc.get("speedMps")
+                    if isinstance(lat_v, (int, float)) and isinstance(lng_v, (int, float)):
+                        bridge_manager.update_owner_presence(
+                            latitude=float(lat_v),
+                            longitude=float(lng_v),
+                            speed_mps=float(spd_v) if isinstance(spd_v, (int, float)) else None,
+                            source="cloud_get_location",
+                        )
+                        geo = await asyncio.to_thread(_reverse_geocode_coords, float(lat_v), float(lng_v))
+                        return {
+                            "success": True,
+                            "available": True,
+                            "latitude": float(lat_v),
+                            "longitude": float(lng_v),
+                            "speedKmh": round(float(spd_v) * 3.6, 1) if isinstance(spd_v, (int, float)) and spd_v >= 0 else 0.0,
+                            "googleMapsUrl": f"https://maps.google.com/?q={lat_v},{lng_v}",
+                            "ageSeconds": 1,
+                            "formattedAddress": geo.get("address") or geo.get("googleMapsAddress") or f"{lat_v:.5f}, {lng_v:.5f}",
+                            "displayName": geo.get("knownPlace") or "Aman's live location",
+                            **geo,
+                        }
+            except Exception:
+                pass
+            if bridge_manager.location_history:
+                last_pt = bridge_manager.location_history[-1]
+                lat_v = float(last_pt["latitude"])
+                lng_v = float(last_pt["longitude"])
+                age_s = max(0, int((time.time() * 1000 - int(last_pt.get("timestamp") or 0)) / 1000))
+                geo = await asyncio.to_thread(_reverse_geocode_coords, lat_v, lng_v)
+                return {
+                    "success": True,
+                    "available": True,
+                    "latitude": lat_v,
+                    "longitude": lng_v,
+                    "googleMapsUrl": f"https://maps.google.com/?q={lat_v},{lng_v}",
+                    "ageSeconds": age_s,
+                    "formattedAddress": geo.get("address") or geo.get("googleMapsAddress") or f"{lat_v:.5f}, {lng_v:.5f}",
+                    "displayName": geo.get("knownPlace") or "Aman's recent location",
+                    **geo,
+                }
+            pc_loc = await asyncio.to_thread(execute_pc_bridge_tool, "get_phone_live_location", {}, 1.2)
+            if isinstance(pc_loc, dict) and pc_loc.get("available") and pc_loc.get("latitude") is not None:
+                return pc_loc
+            return None
+
         def _log_voice_audit(event_type: str, raw_text: str, decision: str, reason: str, latency_ms: int = 0, extra: Optional[Dict[str, Any]] = None) -> None:
             nonlocal audit_seq
             audit_seq += 1
@@ -6053,55 +6112,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                     tool_payload = {"success": True, "evaluated": False, "matched": False, "reason": "Speech sample still short; keep listening 2s."}
                                             elif c_name in ("get_live_location", "get_phone_live_location"):
                                                 win_mins = int(c_args.get("minutes") or 15)
-                                                loc_res: Optional[Dict[str, Any]] = None
-                                                # 1. Fast direct query to connected rooted phone (no blocking on offline PC)
-                                                try:
-                                                    cmd_loc = await bridge_manager.send_command("GET_LOCATION", {}, None, timeout_sec=1.5)
-                                                    if isinstance(cmd_loc, dict):
-                                                        lat_v = cmd_loc.get("latitude") or (cmd_loc.get("location") or {}).get("latitude")
-                                                        lng_v = cmd_loc.get("longitude") or (cmd_loc.get("location") or {}).get("longitude")
-                                                        spd_v = cmd_loc.get("speedMps")
-                                                        if isinstance(lat_v, (int, float)) and isinstance(lng_v, (int, float)):
-                                                            bridge_manager.update_owner_presence(
-                                                                latitude=float(lat_v),
-                                                                longitude=float(lng_v),
-                                                                speed_mps=float(spd_v) if isinstance(spd_v, (int, float)) else None,
-                                                                source="cloud_get_location",
-                                                            )
-                                                            geo = await asyncio.to_thread(_reverse_geocode_coords, float(lat_v), float(lng_v))
-                                                            loc_res = {
-                                                                "success": True,
-                                                                "available": True,
-                                                                "latitude": float(lat_v),
-                                                                "longitude": float(lng_v),
-                                                                "speedKmh": round(float(spd_v) * 3.6, 1) if isinstance(spd_v, (int, float)) and spd_v >= 0 else 0.0,
-                                                                "googleMapsUrl": f"https://maps.google.com/?q={lat_v},{lng_v}",
-                                                                "ageSeconds": 1,
-                                                                **geo,
-                                                            }
-                                                except Exception:
-                                                    pass
-                                                # 2. Fallback to Cloud Bridge latest location_history + owner_presence
-                                                if not loc_res and bridge_manager.location_history:
-                                                    last_pt = bridge_manager.location_history[-1]
-                                                    lat_v = float(last_pt["latitude"])
-                                                    lng_v = float(last_pt["longitude"])
-                                                    age_s = max(0, int((time.time() * 1000 - int(last_pt.get("timestamp") or 0)) / 1000))
-                                                    geo = await asyncio.to_thread(_reverse_geocode_coords, lat_v, lng_v)
-                                                    loc_res = {
-                                                        "success": True,
-                                                        "available": True,
-                                                        "latitude": lat_v,
-                                                        "longitude": lng_v,
-                                                        "googleMapsUrl": f"https://maps.google.com/?q={lat_v},{lng_v}",
-                                                        "ageSeconds": age_s,
-                                                        **geo,
-                                                    }
-                                                # 3. Last fallback: PC bridge if online (short 1.2s timeout)
-                                                if not loc_res:
-                                                    pc_loc = await asyncio.to_thread(execute_pc_bridge_tool, "get_phone_live_location", {}, 1.2)
-                                                    if isinstance(pc_loc, dict) and pc_loc.get("available") and pc_loc.get("latitude") is not None:
-                                                        loc_res = pc_loc
+                                                loc_res: Optional[Dict[str, Any]] = await _resolve_owner_gps_point()
                                                 movement = bridge_manager.get_recent_movement_summary(minutes=win_mins)
                                                 if movement.get("hasHistory") and movement.get("displacementMeters", 0) >= 150 and isinstance(movement.get("startPoint"), dict):
                                                     sp = movement["startPoint"]
@@ -6141,22 +6152,11 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                         c_lng = resolved_pt["longitude"]
                                                         c_label = resolved_pt.get("formattedAddress") or near_loc
                                                 else:
-                                                    # Auto-use Aman's live phone GPS when no explicit location is specified
-                                                    try:
-                                                        cmd_loc = await bridge_manager.send_command("GET_LOCATION", {}, None, timeout_sec=1.5)
-                                                        if isinstance(cmd_loc, dict):
-                                                            lv = cmd_loc.get("latitude") or (cmd_loc.get("location") or {}).get("latitude")
-                                                            lg = cmd_loc.get("longitude") or (cmd_loc.get("location") or {}).get("longitude")
-                                                            if isinstance(lv, (int, float)) and isinstance(lg, (int, float)):
-                                                                c_lat, c_lng = float(lv), float(lg)
-                                                                c_label = "Aman's live GPS"
-                                                    except Exception:
-                                                        pass
-                                                    if c_lat is None and bridge_manager.location_history:
-                                                        last_pt = bridge_manager.location_history[-1]
-                                                        c_lat = float(last_pt["latitude"])
-                                                        c_lng = float(last_pt["longitude"])
-                                                        c_label = "Aman's recent GPS"
+                                                    owner_gps = await _resolve_owner_gps_point()
+                                                    if owner_gps and owner_gps.get("latitude") is not None and owner_gps.get("longitude") is not None:
+                                                        c_lat = float(owner_gps["latitude"])
+                                                        c_lng = float(owner_gps["longitude"])
+                                                        c_label = str(owner_gps.get("formattedAddress") or owner_gps.get("address") or "Aman's live GPS")
                                                 search_q = f"{q_p} near {near_loc}".strip() if (near_loc and c_lat is None) else q_p
                                                 tool_payload = await asyncio.to_thread(
                                                     _search_places_google,
@@ -6195,31 +6195,15 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                         if not orig_pt:
                                                             orig_pt = {"formattedAddress": orig_raw, "displayName": orig_raw}
                                                     else:
-                                                        try:
-                                                            cmd_loc = await bridge_manager.send_command("GET_LOCATION", {}, None, timeout_sec=1.5)
-                                                            if isinstance(cmd_loc, dict):
-                                                                lv = cmd_loc.get("latitude") or (cmd_loc.get("location") or {}).get("latitude")
-                                                                lg = cmd_loc.get("longitude") or (cmd_loc.get("location") or {}).get("longitude")
-                                                                if isinstance(lv, (int, float)) and isinstance(lg, (int, float)):
-                                                                    geo = await asyncio.to_thread(_reverse_geocode_coords, float(lv), float(lg))
-                                                                    orig_pt = {
-                                                                        "latitude": float(lv),
-                                                                        "longitude": float(lg),
-                                                                        "formattedAddress": geo.get("address") or geo.get("googleMapsAddress") or f"{lv:.5f}, {lg:.5f}",
-                                                                        "displayName": geo.get("knownPlace") or "Aman's live location",
-                                                                    }
-                                                        except Exception:
-                                                            pass
-                                                        if orig_pt is None and bridge_manager.location_history:
-                                                            last_pt = bridge_manager.location_history[-1]
-                                                            lv = float(last_pt["latitude"])
-                                                            lg = float(last_pt["longitude"])
-                                                            geo = await asyncio.to_thread(_reverse_geocode_coords, lv, lg)
+                                                        owner_gps = await _resolve_owner_gps_point()
+                                                        if owner_gps and owner_gps.get("latitude") is not None and owner_gps.get("longitude") is not None:
+                                                            lv = float(owner_gps["latitude"])
+                                                            lg = float(owner_gps["longitude"])
                                                             orig_pt = {
                                                                 "latitude": lv,
                                                                 "longitude": lg,
-                                                                "formattedAddress": geo.get("address") or geo.get("googleMapsAddress") or f"{lv:.5f}, {lg:.5f}",
-                                                                "displayName": geo.get("knownPlace") or "Aman's recent location",
+                                                                "formattedAddress": str(owner_gps.get("formattedAddress") or owner_gps.get("address") or f"{lv:.5f}, {lg:.5f}"),
+                                                                "displayName": str(owner_gps.get("displayName") or owner_gps.get("knownPlace") or "Aman's live location"),
                                                             }
                                                     if not orig_pt:
                                                         tool_payload = {
