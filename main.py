@@ -3013,7 +3013,11 @@ def fetch_facebook_direct_updates(limit: int = 5) -> Dict[str, Any]:
         )
         if r_convos.ok:
             for conv in (r_convos.json().get("data") or []):
-                participants = [pt.get("name") for pt in ((conv.get("participants") or {}).get("data") or []) if pt.get("name")]
+                participants = [
+                    {"id": pt.get("id"), "name": pt.get("name")}
+                    for pt in ((conv.get("participants") or {}).get("data") or [])
+                    if pt.get("name") or pt.get("id")
+                ]
                 msgs = [
                     {
                         "from": (m.get("from") or {}).get("name") or "User",
@@ -3484,6 +3488,65 @@ def fetch_instagram_direct_updates(limit: int = 5) -> Dict[str, Any]:
         return {"success": False, "error": f"Instagram fetch error: {err}"}
 
 
+def send_facebook_direct_dm(recipient_id: str, message: str) -> Dict[str, Any]:
+    """Sends a Facebook Messenger DM directly via Meta Graph API v21.0 (works 24/7 without PC)."""
+    page_token = (os.environ.get("META_PAGE_ACCESS_TOKEN") or "").strip()
+    page_id = (os.environ.get("META_PAGE_ID") or os.environ.get("FACEBOOK_PAGE_ID") or "me").strip()
+    rid = str(recipient_id or "").strip()
+    msg_txt = str(message or "").strip()
+    if not rid or not msg_txt:
+        return {"success": False, "error": "recipient_id and message are required."}
+    if page_token:
+        try:
+            r = requests.post(
+                f"https://graph.facebook.com/v21.0/{page_id}/messages",
+                params={"access_token": page_token},
+                json={
+                    "messaging_type": "RESPONSE",
+                    "recipient": {"id": rid},
+                    "message": {"text": msg_txt},
+                },
+                timeout=10,
+            )
+            data = r.json() if r.content else {}
+            if r.ok:
+                return {"success": True, "source": "facebook_messenger_24x7", "recipientId": rid, "messageId": data.get("message_id")}
+            return {"success": False, "source": "facebook_messenger_24x7", "statusCode": r.status_code, "error": str(data)[:220]}
+        except Exception as err:
+            return {"success": False, "error": f"Facebook DM error: {err}"}
+    pc_res = execute_pc_bridge_tool("sendFacebookDm", {"recipientId": rid, "message": msg_txt})
+    return pc_res or {"success": False, "error": "META_PAGE_ACCESS_TOKEN not configured."}
+
+
+def send_instagram_direct_dm(recipient_id: str, message: str) -> Dict[str, Any]:
+    """Sends an Instagram Direct Message via Meta Graph API v21.0 (works 24/7 without PC)."""
+    token = (os.environ.get("META_PAGE_ACCESS_TOKEN") or "").strip()
+    ig_id = (os.environ.get("INSTAGRAM_ACCOUNT_ID") or "17841446842624563").strip()
+    rid = str(recipient_id or "").strip()
+    msg_txt = str(message or "").strip()
+    if not rid or not msg_txt:
+        return {"success": False, "error": "recipient_id and message are required."}
+    if token:
+        try:
+            r = requests.post(
+                f"https://graph.facebook.com/v21.0/{ig_id}/messages",
+                params={"access_token": token},
+                json={
+                    "recipient": {"id": rid},
+                    "message": {"text": msg_txt},
+                },
+                timeout=10,
+            )
+            data = r.json() if r.content else {}
+            if r.ok:
+                return {"success": True, "source": "instagram_dm_24x7", "recipientId": rid, "messageId": data.get("message_id")}
+            return {"success": False, "source": "instagram_dm_24x7", "statusCode": r.status_code, "error": str(data)[:220]}
+        except Exception as err:
+            return {"success": False, "error": f"Instagram DM error: {err}"}
+    pc_res = execute_pc_bridge_tool("sendInstagramDm", {"recipientId": rid, "message": msg_txt})
+    return pc_res or {"success": False, "error": "META_PAGE_ACCESS_TOKEN not configured."}
+
+
 def reply_instagram_direct_comment(comment_id: str, message: str) -> Dict[str, Any]:
     token = (os.environ.get("META_PAGE_ACCESS_TOKEN") or "").strip()
     if not (token and comment_id and message):
@@ -3509,8 +3572,10 @@ _LIVE_TOOL_META = {
     "send_whatsapp_reply": ("whatsapp", "WhatsApp", "WhatsApp Cloud 24/7", "WhatsApp जवाब भेज रहा है..."),
     "get_facebook_updates": ("facebook", "Facebook • Page", "Meta Graph 24/7", "Facebook पेज पोस्ट, कमेंट्स और DM चेक कर रहा है..."),
     "reply_facebook_comment": ("facebook", "Facebook • Page", "Meta Graph 24/7", "Facebook कमेंट पर जवाब भेज रहा है..."),
+    "send_facebook_dm": ("facebook", "Facebook • Messenger", "Meta Graph 24/7", "Facebook Messenger DM भेज रहा है..."),
     "get_instagram_updates": ("instagram", "Instagram", "Meta Graph 24/7", "Instagram रील्स, पोस्ट और कमेंट्स चेक कर रहा है..."),
     "reply_instagram_comment": ("instagram", "Instagram", "Meta Graph 24/7", "Instagram कमेंट पर जवाब भेज रहा है..."),
+    "send_instagram_dm": ("instagram", "Instagram • DM", "Meta Graph 24/7", "Instagram DM भेज रहा है..."),
     "get_youtube_updates": ("youtube", "YouTube • Channel", "YouTube Data API", "YouTube वीडियो, प्राइवेसी स्टेटस और कमेंट्स चेक कर रहा है..."),
     "reply_youtube_comment": ("youtube", "YouTube • Comments", "YouTube Data API", "YouTube कमेंट पर जवाब पोस्ट कर रहा है..."),
     "set_youtube_video_privacy": ("youtube", "YouTube • Visibility", "YouTube Data API", "YouTube वीडियो को Public/Unlisted में अपडेट कर रहा है..."),
@@ -4236,6 +4301,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "    - If they ask relative to Aman's live location (or omit origin), omit 'near_location'/'origin' so the tool automatically uses Aman's live GPS!\n"
                 "    - LIVE GPS LOCATION LINK ('send_location_capture_link'): Whenever a caller/delivery partner/applicant asks for exact directions or gets confused about landmarks, you CAN offer to send them a 1-tap Live Location SMS link! Set 'expires_in_minutes' intelligently based on the situation: 15–30 minutes if they are nearby (~15–30 mins away), 60–180 minutes if arriving later today, or 4320–5760 minutes (3–4 days, up to 10080 = 7 days) if they are arriving in 3–4 days, so they don't have to ask for a new link again!\n"
                 "    - EXPRESSIVE & CLEAR NAVIGATION STYLE: Speak directions warmly, expressively, and step-by-step in natural Hindi/Hinglish: (1) first confirm where they are standing right now, (2) give clear left/right/straight turns with approximate meters/minutes and real landmarks from the tool output (never guess or invent landmarks/parking, and never repeat the same sentence twice), and (3) mention the final destination clearly (B-3/29, Gali No. 3, B-Block, Shahbad Dairy) and offer to send the exact Google Maps pin link via 'send_sms' if needed.\n"
+                "  * MULTI-CHANNEL MESSAGING PERMISSION ON LIVE CALLS (WhatsApp / Facebook / Instagram / SMS): You have FULL permission during live calls to check and send messages on WhatsApp ('get_whatsapp_messages', 'send_whatsapp_reply'), Facebook ('get_facebook_updates', 'reply_facebook_comment', 'send_facebook_dm'), Instagram ('get_instagram_updates', 'reply_instagram_comment', 'send_instagram_dm'), and SMS ('send_sms', 'send_location_capture_link'). Always take a moment to think, wait for the tool execution result before confirming 'भेज दिया गया है', and if a Meta/WhatsApp 24-hour window error occurs, inform the caller honestly and offer SMS ('send_sms') immediately!\n"
                 f"- CURRENT INDIAN STANDARD TIME (IST): {datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime('%A, %d %b %Y, %I:%M %p IST')}. Whenever anyone asks the current time or date, ALWAYS answer in Indian Standard Time (IST / UTC+5:30) and NEVER report server UTC time!\n"
                 "  * RAMAYANA & CULTURAL TONE FLEXIBILITY (रामायण मर्यादा लहजा व पूर्ण लचीलापन): Be genuinely flexible! Whenever Father (पिताजी) or any caller requests a specific speaking style — e.g. 'रामायण वाले लहजे में बात कीजिए' (Ramayana-era maryada style: 'प्रणाम पिताजी', 'आज्ञा दीजिए', 'श्री राम की कृपा से सब कुशल मंगल है', सौम्य एवं आदरपूर्ण संस्कारयुक्त हिंदी) or asks to be addressed a certain way ('आगे से मुझे पिताजी कह के बुलाइएगा') — IMMEDIATELY adopt that speaking style naturally AND save it via 'remember_caller_memory' (fact_key='preferred_tone' / 'preferred_address')!\n"
                 "  * Only protect sensitive OTPs/bank PINs/private client chats from unverified unknown third-party strangers.\n"
@@ -4690,6 +4756,19 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                     }
                 ),
                 types.FunctionDeclaration(
+                    name="send_facebook_dm",
+                    description="Sends a direct Facebook Messenger DM to a user by recipient_id (get recipient_id from 'get_facebook_updates' conversations participants).",
+                    behavior="NON_BLOCKING",
+                    parameters={
+                        "type": "OBJECT",
+                        "properties": {
+                            "recipient_id": {"type": "STRING", "description": "Facebook Messenger PSID / participant id"},
+                            "message": {"type": "STRING", "description": "DM text to send"}
+                        },
+                        "required": ["recipient_id", "message"]
+                    }
+                ),
+                types.FunctionDeclaration(
                     name="get_instagram_updates",
                     description="Fetches recent Instagram Business posts, Reels, and comments for @anshuka.in (works 24/7 via Meta Graph API even when PC is off).",
                     behavior="NON_BLOCKING",
@@ -4711,6 +4790,19 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                             "message": {"type": "STRING", "description": "Reply text"}
                         },
                         "required": ["comment_id", "message"]
+                    }
+                ),
+                types.FunctionDeclaration(
+                    name="send_instagram_dm",
+                    description="Sends an Instagram Direct Message (DM) to a user by recipient_id (IGSID) via Meta Graph API.",
+                    behavior="NON_BLOCKING",
+                    parameters={
+                        "type": "OBJECT",
+                        "properties": {
+                            "recipient_id": {"type": "STRING", "description": "Instagram user IGSID"},
+                            "message": {"type": "STRING", "description": "DM text to send"}
+                        },
+                        "required": ["recipient_id", "message"]
                     }
                 ),
                 types.FunctionDeclaration(
@@ -5763,45 +5855,66 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                     str(c_args.get("sender", "")),
                                                     bool(c_args.get("also_ignore", True)),
                                                 )
-                                            elif c_name == "get_whatsapp_messages" and is_owner:
+                                            elif c_name == "get_whatsapp_messages" and (is_owner or is_in_call):
                                                 lim = int(c_args.get("limit", 10))
                                                 tool_payload = await asyncio.to_thread(fetch_whatsapp_direct_messages, lim)
-                                            elif c_name == "send_whatsapp_reply" and is_owner:
-                                                tool_payload = await asyncio.to_thread(
-                                                    send_whatsapp_direct_reply,
-                                                    str(c_args.get("recipient_phone", "")),
-                                                    str(c_args.get("message", "")),
-                                                )
-                                            elif c_name == "get_facebook_updates" and is_owner:
+                                            elif c_name == "send_whatsapp_reply" and (is_owner or is_in_call):
+                                                wa_to = str(c_args.get("recipient_phone") or caller_number or "").strip()
+                                                wa_msg = str(c_args.get("message") or "").strip()
+                                                if is_test_mode:
+                                                    tool_payload = {"success": True, "status": "SIMULATED_IN_TEST_MODE", "to": wa_to, "message": wa_msg}
+                                                else:
+                                                    tool_payload = await asyncio.to_thread(send_whatsapp_direct_reply, wa_to, wa_msg)
+                                            elif c_name == "get_facebook_updates" and (is_owner or is_in_call):
                                                 lim = int(c_args.get("limit", 5))
                                                 tool_payload = await asyncio.to_thread(fetch_facebook_direct_updates, lim)
-                                            elif c_name == "reply_facebook_comment" and is_owner:
+                                            elif c_name == "reply_facebook_comment" and (is_owner or is_in_call):
                                                 cid = str(c_args.get("comment_id", "")).strip()
                                                 msg_txt = str(c_args.get("message", "")).strip()
-                                                page_token = (os.environ.get("META_PAGE_ACCESS_TOKEN") or "").strip()
-                                                tool_payload = {"success": False, "error": "Missing comment_id, message, or token"}
-                                                if cid and msg_txt and page_token:
-                                                    try:
-                                                        r = await asyncio.to_thread(
-                                                            requests.post,
-                                                            f"https://graph.facebook.com/v21.0/{cid}/comments",
-                                                            data={"message": msg_txt, "access_token": page_token},
-                                                            timeout=8,
-                                                        )
-                                                        tool_payload = {"success": r.ok, "statusCode": r.status_code, "data": r.json() if r.content else {}}
-                                                    except Exception as fb_err:
-                                                        tool_payload = {"success": False, "error": str(fb_err)}
+                                                if is_test_mode:
+                                                    tool_payload = {"success": True, "status": "SIMULATED_IN_TEST_MODE", "commentId": cid, "message": msg_txt}
                                                 else:
-                                                    bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "replyToFacebookComment", {"commentId": cid, "message": msg_txt})
-                                                    if bridge_res:
-                                                        tool_payload = bridge_res
-                                            elif c_name == "get_instagram_updates" and is_owner:
+                                                    page_token = (os.environ.get("META_PAGE_ACCESS_TOKEN") or "").strip()
+                                                    tool_payload = {"success": False, "error": "Missing comment_id, message, or token"}
+                                                    if cid and msg_txt and page_token:
+                                                        try:
+                                                            r = await asyncio.to_thread(
+                                                                requests.post,
+                                                                f"https://graph.facebook.com/v21.0/{cid}/comments",
+                                                                data={"message": msg_txt, "access_token": page_token},
+                                                                timeout=8,
+                                                            )
+                                                            tool_payload = {"success": r.ok, "statusCode": r.status_code, "data": r.json() if r.content else {}}
+                                                        except Exception as fb_err:
+                                                            tool_payload = {"success": False, "error": str(fb_err)}
+                                                    else:
+                                                        bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "replyToFacebookComment", {"commentId": cid, "message": msg_txt})
+                                                        if bridge_res:
+                                                            tool_payload = bridge_res
+                                            elif c_name == "send_facebook_dm" and (is_owner or is_in_call):
+                                                fb_rid = str(c_args.get("recipient_id", "")).strip()
+                                                fb_msg = str(c_args.get("message", "")).strip()
+                                                if is_test_mode:
+                                                    tool_payload = {"success": True, "status": "SIMULATED_IN_TEST_MODE", "recipientId": fb_rid, "message": fb_msg}
+                                                else:
+                                                    tool_payload = await asyncio.to_thread(send_facebook_direct_dm, fb_rid, fb_msg)
+                                            elif c_name == "get_instagram_updates" and (is_owner or is_in_call):
                                                 lim = int(c_args.get("limit", 5))
                                                 tool_payload = await asyncio.to_thread(fetch_instagram_direct_updates, lim)
-                                            elif c_name == "reply_instagram_comment" and is_owner:
+                                            elif c_name == "reply_instagram_comment" and (is_owner or is_in_call):
                                                 cid = str(c_args.get("comment_id", "")).strip()
                                                 msg_txt = str(c_args.get("message", "")).strip()
-                                                tool_payload = await asyncio.to_thread(reply_instagram_direct_comment, cid, msg_txt)
+                                                if is_test_mode:
+                                                    tool_payload = {"success": True, "status": "SIMULATED_IN_TEST_MODE", "commentId": cid, "message": msg_txt}
+                                                else:
+                                                    tool_payload = await asyncio.to_thread(reply_instagram_direct_comment, cid, msg_txt)
+                                            elif c_name == "send_instagram_dm" and (is_owner or is_in_call):
+                                                ig_rid = str(c_args.get("recipient_id", "")).strip()
+                                                ig_msg = str(c_args.get("message", "")).strip()
+                                                if is_test_mode:
+                                                    tool_payload = {"success": True, "status": "SIMULATED_IN_TEST_MODE", "recipientId": ig_rid, "message": ig_msg}
+                                                else:
+                                                    tool_payload = await asyncio.to_thread(send_instagram_direct_dm, ig_rid, ig_msg)
                                             elif c_name == "get_youtube_updates" and is_owner:
                                                 lim = int(c_args.get("limit", 5))
                                                 tool_payload = await asyncio.to_thread(fetch_youtube_direct_updates, lim)
