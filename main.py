@@ -4518,6 +4518,20 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 }
             ),
             types.FunctionDeclaration(
+                name="search_caller_memory",
+                description="Searches multi-year hierarchical relational memory (past calls, isolated threads/scenarios, likes/dislikes, preferences, and monthly/yearly summaries) by topic or keyword when a caller mentions an older project, preference, or past interaction.",
+                behavior="NON_BLOCKING",
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "query": {"type": "STRING", "description": "Topic, preference, project, or keyword to recall across years of history"},
+                        "caller_number": {"type": "STRING", "description": "Optional caller phone number (defaults to current caller; omit to search globally)"},
+                        "limit": {"type": "INTEGER", "description": "Max matches per memory layer (default: 5)"}
+                    },
+                    "required": ["query"]
+                }
+            ),
+            types.FunctionDeclaration(
                 name="remember_caller_memory",
                 description="Persistently saves or updates a caller's name, preferred address/honorific (e.g. 'पिताजी'), relationship, work/project context, facts, or follow-up commitment so Rahu remembers them on future calls. ALWAYS invoke this immediately whenever a caller states their name, preferred honorific, or asks to be remembered.",
                 behavior="NON_BLOCKING",
@@ -5511,6 +5525,26 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                             elif c_name == "lookup_caller_context":
                                                 target_c = str(c_args.get("caller_number", "") or caller_number).strip()
                                                 tool_payload = await asyncio.to_thread(resolve_in_call_caller_context, target_c, persona_mode)
+                                            elif c_name == "search_caller_memory":
+                                                q_mem = str(c_args.get("query") or "").strip()
+                                                c_mem = str(c_args.get("caller_number") or caller_number or "").strip()
+                                                lim_mem = int(c_args.get("limit") or 5)
+                                                bridge_mem = await asyncio.to_thread(
+                                                    execute_pc_bridge_tool,
+                                                    "searchCallerMemory",
+                                                    {"query": q_mem, "callerNumber": c_mem, "limit": lim_mem},
+                                                    4.0,
+                                                )
+                                                if isinstance(bridge_mem, dict) and bridge_mem.get("success"):
+                                                    tool_payload = bridge_mem
+                                                else:
+                                                    local_ctx = await asyncio.to_thread(resolve_in_call_caller_context, c_mem, persona_mode)
+                                                    tool_payload = {
+                                                        "success": True,
+                                                        "source": "cloud_fallback_memory",
+                                                        "query": q_mem,
+                                                        "callerContext": local_ctx.get("contextBlock") or "",
+                                                    }
                                             elif c_name == "remember_caller_memory":
                                                 mem_phone = str(c_args.get("caller_number") or caller_number or "").strip()
                                                 mem_name = str(c_args.get("caller_name") or "").strip()
