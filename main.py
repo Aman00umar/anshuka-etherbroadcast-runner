@@ -2802,6 +2802,27 @@ def _search_cloud_and_pc_contacts(query: str) -> Dict[str, Any]:
 def resolve_in_call_caller_context(caller_number: str, persona_mode: str = "in_call_attendant") -> Dict[str, Any]:
     """Resolves caller identity across CRM store, Learned Caller Memory, Synced Android Contacts, Home PC (Google Contacts + Relational Memory), Cloud transcripts, and Tiered Presence."""
     clean_caller = str(caller_number or "").strip()
+    digits_only = re.sub(r"\D", "", clean_caller)[-10:]
+    if digits_only in ("9871476086", "8527920720", "7048993866"):
+        owner_ctx_block = (
+            f"[CALLER IDENTITY & CONTEXT FOR {clean_caller}]\n"
+            "- Recognized Contact Name: अमन कुमार जी (Aman Kumar — Owner) (OWNER SELF — NEVER address as Manoj Ji!)\n"
+            "- Relationship / Role: Master Aman Kumar (Owner & Founder, Aman Tech Solutions / anshuka.in)\n"
+            "- Category: OWNER_SELF\n"
+            "- Context & Handling Guidance: This is Master Aman Kumar calling from his own personal/business number. Greet him warmly as 'नमस्ते अमन जी!' and NEVER mistake him for Manoj Ji."
+        )
+        return {
+            "found": True,
+            "displayName": "अमन कुमार जी (Aman Kumar)",
+            "relationship": "Owner (Aman Kumar)",
+            "category": "OWNER_SELF",
+            "organization": "Aman Tech Solutions / anshuka.in",
+            "email": "contact@anshuka.in",
+            "summary": "Master Aman Kumar calling from his own verified number.",
+            "pendingActionItems": [],
+            "contextBlock": owner_ctx_block,
+            "presenceContext": bridge_manager.get_tiered_presence("OWNER_SELF"),
+        }
     local_crm = _lookup_local_crm_contact(clean_caller)
     learned_mem = _lookup_learned_memory(clean_caller)
     synced_phone_contact = bridge_manager.lookup_synced_contact(clean_caller)
@@ -3731,6 +3752,329 @@ def fetch_pc_bridge_status_sync() -> Dict[str, Any]:
     return {"pcOnline": False}
 
 
+import secrets
+
+_CALLER_LOC_TOKENS: Dict[str, Dict[str, Any]] = {}
+
+
+def _format_expiry_label_hi(minutes: int) -> str:
+    if minutes < 60:
+        return f"{minutes} मिनट"
+    if minutes < 1440:
+        hrs = round(minutes / 60, 1)
+        hrs_str = str(int(hrs)) if hrs == int(hrs) else str(hrs)
+        return f"{hrs_str} घंटे"
+    days = round(minutes / 1440, 1)
+    days_str = str(int(days)) if days == int(days) else str(days)
+    return f"{days_str} दिन"
+
+
+def _prune_expired_caller_loc_tokens() -> None:
+    now = time.time()
+    expired = [k for k, v in _CALLER_LOC_TOKENS.items() if float(v.get("expiresAt") or 0) < now - 300]
+    for k in expired:
+        _CALLER_LOC_TOKENS.pop(k, None)
+
+
+def _create_caller_loc_token(
+    caller_number: str,
+    expires_in_minutes: int,
+    reason: str = "",
+    travel_mode: str = "WALK",
+    destination: str = "28.7426852,77.0947874",
+    session_holder: Optional[Dict[str, Any]] = None,
+    event_loop: Optional[Any] = None,
+    is_test_mode: bool = False,
+) -> Dict[str, Any]:
+    _prune_expired_caller_loc_tokens()
+    mins = max(5, min(int(expires_in_minutes or 30), 10080))
+    token = secrets.token_urlsafe(8)
+    now = time.time()
+    expires_at = now + mins * 60
+    ist_dt = datetime.fromtimestamp(expires_at, tz=timezone(timedelta(hours=5, minutes=30)))
+    base_url = (os.environ.get("PUBLIC_BASE_URL") or os.environ.get("CLOUD_RUNNER_PUBLIC_URL") or "https://cloud.anshuka.in").rstrip("/")
+    share_url = f"{base_url}/loc/{token}"
+    _CALLER_LOC_TOKENS[token] = {
+        "token": token,
+        "callerNumber": caller_number,
+        "expiresInMinutes": mins,
+        "expiresLabelHi": _format_expiry_label_hi(mins),
+        "expiresAt": expires_at,
+        "expiresAtIst": ist_dt.strftime("%d %b %Y, %I:%M %p IST"),
+        "reason": reason,
+        "travelMode": _normalize_travel_mode(travel_mode or "WALK"),
+        "destination": destination or "28.7426852,77.0947874",
+        "sessionHolder": session_holder,
+        "eventLoop": event_loop,
+        "isTestMode": is_test_mode,
+        "lastLocation": None,
+        "lastPushedLat": None,
+        "lastPushedLng": None,
+    }
+    return {
+        "token": token,
+        "url": share_url,
+        "expiresInMinutes": mins,
+        "expiresLabelHi": _format_expiry_label_hi(mins),
+        "expiresAtIst": ist_dt.strftime("%d %b %Y, %I:%M %p IST"),
+    }
+
+
+@app.get("/loc/{token}", response_class=HTMLResponse)
+async def caller_live_location_page(token: str):
+    _prune_expired_caller_loc_tokens()
+    entry = _CALLER_LOC_TOKENS.get(token)
+    if not entry or time.time() > float(entry.get("expiresAt") or 0):
+        return HTMLResponse(
+            content="""<!doctype html><html lang="hi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Link Expired - anshuka.in</title><style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px;text-align:center}.card{background:#1e293b;border:1px solid #334155;border-radius:16px;padding:28px;max-width:420px}</style></head><body><div class="card"><h2>⏳ लिंक समाप्त हो चुका है</h2><p>यह लाइव लोकेशन लिंक एक्सपायर हो गया है। कृपया नया लिंक प्राप्त करने के लिए कॉल पर राहु से कहें।</p></div></body></html>""",
+            status_code=410,
+        )
+    exp_label = entry.get("expiresLabelHi") or "30 मिनट"
+    exp_ist = entry.get("expiresAtIst") or ""
+    html = f"""<!doctype html>
+<html lang="hi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Live Navigation - Aman Tech Solutions (anshuka.in)</title>
+  <style>
+    body{{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#f8fafc;margin:0;padding:18px;display:flex;justify-content:center}}
+    .wrap{{width:100%;max-width:460px;background:#1e293b;border:1px solid #334155;border-radius:18px;padding:22px;box-shadow:0 12px 32px rgba(0,0,0,.35)}}
+    h1{{font-size:20px;margin:0 0 6px}}
+    .sub{{font-size:13px;color:#94a3b8;margin-bottom:16px}}
+    .btn{{width:100%;padding:15px;border:none;border-radius:12px;background:#22c55e;color:#052e16;font-size:16px;font-weight:700;cursor:pointer}}
+    .btn:disabled{{opacity:.6}}
+    .box{{margin-top:16px;background:#0f172a;border:1px solid #334155;border-radius:12px;padding:14px;font-size:14px;line-height:1.55;display:none}}
+    .step{{margin:6px 0;padding-left:8px;border-left:3px solid #38bdf8}}
+    .gmaps{{display:inline-block;margin-top:12px;padding:11px 14px;background:#38bdf8;color:#082f49;border-radius:10px;text-decoration:none;font-weight:700;font-size:14px}}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>📍 लाइव लोकेशन और रास्ता</h1>
+    <div class="sub">Aman Kumar (anshuka.in) • B-3/29, Gali No. 3, Shahbad Dairy<br>लिंक वैधता: <b>{exp_label}</b> ({exp_ist} तक)</div>
+    <button id="shareBtn" class="btn" onclick="startSharing()">📍 मेरी लाइव लोकेशन भेजें (Allow GPS)</button>
+    <div id="statusBox" class="box"></div>
+    <div id="routeBox" class="box"></div>
+  </div>
+  <script>
+    let watchId = null;
+    let lastSentAt = 0;
+    const statusBox = document.getElementById('statusBox');
+    const routeBox = document.getElementById('routeBox');
+    const btn = document.getElementById('shareBtn');
+
+    function showStatus(msg) {{
+      statusBox.style.display = 'block';
+      statusBox.innerHTML = msg;
+    }}
+
+    async function sendCoords(lat, lng, acc) {{
+      try {{
+        const res = await fetch('/api/loc/{token}', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ latitude: lat, longitude: lng, accuracy: acc }})
+        }});
+        const data = await res.json();
+        if (!res.ok || !data.success) {{
+          showStatus('❌ ' + (data.error || 'लोकेशन अपडेट में समस्या आई।'));
+          return;
+        }}
+        showStatus('✅ <b>लोकेशन मिल गई!</b><br>📌 अभी आप यहाँ हैं: ' + (data.currentAddress || (lat.toFixed(5)+', '+lng.toFixed(5))) + (data.nearbyText ? '<br>🏪 पास की जगहें: ' + data.nearbyText : ''));
+        if (data.directions && data.directions.success) {{
+          const d = data.directions;
+          let html = '<b>🧭 घर तक का रास्ता (' + (d.totalDistance || '') + ' • ' + (d.totalDuration || '') + ')</b>';
+          (d.steps || []).slice(0, 6).forEach(s => {{
+            html += '<div class="step">' + s.instruction + (s.distance ? ' (' + s.distance + ')' : '') + '</div>';
+          }});
+          if (d.googleMapsDirectionsUrl) {{
+            html += '<a class="gmaps" target="_blank" href="' + d.googleMapsDirectionsUrl + '">🗺️ Google Maps में खोलें</a>';
+          }}
+          routeBox.style.display = 'block';
+          routeBox.innerHTML = html;
+        }}
+      }} catch (e) {{
+        showStatus('⚠️ नेटवर्क एरर: ' + e.message);
+      }}
+    }}
+
+    function startSharing() {{
+      if (!navigator.geolocation) {{
+        showStatus('❌ आपके ब्राउज़र में GPS लोकेशन सपोर्ट नहीं है।');
+        return;
+      }}
+      btn.disabled = true;
+      btn.textContent = '📡 लाइव लोकेशन शेयर हो रही है...';
+      showStatus('⏳ GPS लोकेशन ली जा रही है, कृपया Allow दबाएं...');
+      watchId = navigator.geolocation.watchPosition(
+        (pos) => {{
+          const now = Date.now();
+          if (now - lastSentAt < 7000) return;
+          lastSentAt = now;
+          sendCoords(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy);
+        }},
+        (err) => {{
+          btn.disabled = false;
+          btn.textContent = '📍 दोबारा कोशिश करें';
+          showStatus('❌ लोकेशन अनुमति नहीं मिली: ' + err.message);
+        }},
+        {{ enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }}
+      );
+    }}
+  </script>
+</body>
+</html>"""
+    return HTMLResponse(content=html)
+
+
+@app.post("/api/loc/{token}")
+async def caller_live_location_ingest(token: str, request: Request):
+    _prune_expired_caller_loc_tokens()
+    entry = _CALLER_LOC_TOKENS.get(token)
+    if not entry or time.time() > float(entry.get("expiresAt") or 0):
+        return {"success": False, "error": "Location link expired or invalid."}
+    body = await request.json()
+    lat = body.get("latitude")
+    lng = body.get("longitude")
+    acc = body.get("accuracy")
+    if not isinstance(lat, (int, float)) or not isinstance(lng, (int, float)):
+        return {"success": False, "error": "Valid latitude and longitude are required."}
+    lat_f, lng_f = float(lat), float(lng)
+
+    geo = await asyncio.to_thread(_reverse_geocode_coords, lat_f, lng_f)
+    current_addr = str(geo.get("knownPlace") or geo.get("googleMapsAddress") or geo.get("address") or f"{lat_f:.5f}, {lng_f:.5f}")
+    nearby_res = await asyncio.to_thread(
+        _search_places_google,
+        "store OR shop OR medical OR market OR mandir",
+        lat_f,
+        lng_f,
+        "caller live GPS",
+        250,
+        5,
+        False,
+    )
+    nearby_names = [str(p.get("name") or "").strip() for p in (nearby_res.get("places") or []) if isinstance(p, dict) and p.get("name")]
+    nearby_text = ", ".join(nearby_names[:4])
+
+    dest_str = str(entry.get("destination") or "28.7426852,77.0947874")
+    dest_parsed = _parse_lat_lng_string(dest_str)
+    if dest_parsed:
+        dest_pt = {
+            "latitude": dest_parsed[0],
+            "longitude": dest_parsed[1],
+            "formattedAddress": "B-3/29, Gali No. 3, B-Block, Shahbad Dairy, North West Delhi, Delhi - 110042, India",
+            "displayName": "Aman Kumar (anshuka.in) - B-3/29, Shahbad Dairy",
+        }
+    else:
+        dest_pt = await asyncio.to_thread(_geocode_place_text, dest_str, 28.7426852, 77.0947874) or {"formattedAddress": dest_str}
+
+    orig_pt = {
+        "latitude": lat_f,
+        "longitude": lng_f,
+        "formattedAddress": current_addr,
+        "displayName": current_addr,
+    }
+    travel_mode = str(entry.get("travelMode") or "WALK")
+    directions = await asyncio.to_thread(_compute_routes_google, orig_pt, dest_pt, travel_mode, "hi")
+
+    entry["lastLocation"] = {
+        "latitude": lat_f,
+        "longitude": lng_f,
+        "accuracy": acc,
+        "currentAddress": current_addr,
+        "nearbyStores": nearby_names[:5],
+        "directions": directions,
+        "updatedAt": time.time(),
+    }
+
+    prev_lat = entry.get("lastPushedLat")
+    prev_lng = entry.get("lastPushedLng")
+    moved_enough = (
+        prev_lat is None
+        or prev_lng is None
+        or bridge_manager._haversine_meters(lat_f, lng_f, float(prev_lat), float(prev_lng)) >= 35.0
+    )
+    sess_holder = entry.get("sessionHolder")
+    sess_obj = sess_holder.get("session") if isinstance(sess_holder, dict) else None
+    ev_loop = entry.get("eventLoop")
+    if moved_enough and sess_obj is not None and ev_loop is not None:
+        entry["lastPushedLat"] = lat_f
+        entry["lastPushedLng"] = lng_f
+        steps_txt = " -> ".join(
+            f"{s.get('instruction', '')} ({s.get('distance', '')})"
+            for s in (directions.get("steps") or [])[:4]
+        )
+        push_msg = (
+            f"[CALLER LIVE LOCATION RECEIVED]\n"
+            f"- Caller GPS: {lat_f:.6f}, {lng_f:.6f}\n"
+            f"- Exact Current Place: {current_addr}\n"
+            f"- Nearby Stores/Landmarks: {nearby_text or 'N/A'}\n"
+            f"- Route to Home/Office ({travel_mode}): {directions.get('totalDistance', '')} ({directions.get('totalDuration', '')})\n"
+            f"- Steps: {steps_txt}\n"
+            f"Speak immediately in warm Hindi/Hinglish: tell the caller where they are standing right now, mention nearby stores/landmarks, and guide them clearly step-by-step!"
+        )
+
+        async def _push_to_live():
+            try:
+                await sess_obj.send_client_content(
+                    turns=[types.Content(role="user", parts=[types.Part.from_text(text=push_msg)])],
+                    turn_complete=True,
+                )
+            except Exception as p_err:
+                print(f"[LiveLocPush] warning: {p_err}")
+
+        try:
+            asyncio.run_coroutine_threadsafe(_push_to_live(), ev_loop)
+        except Exception:
+            pass
+
+    return {
+        "success": True,
+        "currentAddress": current_addr,
+        "nearbyStores": nearby_names[:5],
+        "nearbyText": nearby_text,
+        "directions": directions,
+    }
+
+
+@app.get("/api/test-mode/directions")
+async def test_mode_directions(
+    origin: str = "Hanuman Mandir, Main Market, Shahbad Dairy, Delhi",
+    destination: str = "home",
+    travel_mode: str = "WALK",
+    caller_number: str = "+919871476086",
+):
+    """Local/Cloud Test Mode verification endpoint for caller identity and turn-by-turn navigation."""
+    home_lat, home_lng = 28.7426852, 77.0947874
+    caller_info = await asyncio.to_thread(resolve_in_call_caller_context, caller_number, "in_call_test")
+    orig_pt = await asyncio.to_thread(_geocode_place_text, origin, home_lat, home_lng)
+    if not orig_pt:
+        orig_pt = {"formattedAddress": origin, "displayName": origin}
+    dest_lower = destination.lower()
+    if any(k in dest_lower for k in ("home", "ghar", "घर", "office", "anshuka", "b-3/29")):
+        dest_pt = {
+            "latitude": home_lat,
+            "longitude": home_lng,
+            "formattedAddress": "B-3/29, Gali No. 3, B-Block, Shahbad Dairy, North West Delhi, Delhi - 110042, India",
+            "displayName": "Aman Kumar (anshuka.in) - B-3/29, Shahbad Dairy",
+        }
+    else:
+        dest_pt = await asyncio.to_thread(_geocode_place_text, destination, home_lat, home_lng) or {"formattedAddress": destination}
+    route_res = await asyncio.to_thread(_compute_routes_google, orig_pt, dest_pt, travel_mode, "hi")
+    return {
+        "testMode": True,
+        "caller": {
+            "number": caller_number,
+            "displayName": caller_info.get("displayName"),
+            "category": caller_info.get("category"),
+        },
+        "originResolved": orig_pt,
+        "destinationResolved": dest_pt,
+        "directions": route_res,
+    }
+
+
 @app.websocket("/api/live-agent")
 @app.websocket("/api/mobile/voice/session")
 async def gemini_live_voice_agent_ws(websocket: WebSocket):
@@ -3790,6 +4134,8 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
 
     is_owner = True
     persona_mode = "owner"
+    is_test_mode = False
+    test_scenario = ""
     background_standby = False
     caller_number = ""
     initial_prompt = ""
@@ -3811,8 +4157,10 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                     voice_name = _load_default_voice()
                 is_owner = bool(init_json.get("isOwner", True))
                 persona_mode = str(init_json.get("personaMode", "owner"))
+                is_test_mode = bool(init_json.get("testMode", False)) or persona_mode in ("test", "in_call_test")
+                test_scenario = str(init_json.get("testScenario") or "").strip()
                 background_standby = bool(init_json.get("backgroundStandby", False))
-                caller_number = str(init_json.get("callerNumber") or "").strip()
+                caller_number = str(init_json.get("callerNumber") or init_json.get("testCallerNumber") or "").strip()
                 initial_prompt = str(init_json.get("initialPrompt") or "").strip()
                 rec_sid = str(init_json.get("recordingSessionId") or "").strip()
                 if rec_sid:
@@ -3848,7 +4196,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 bridge_manager.standby_live_sockets.discard(websocket)
             return
 
-        is_in_call = persona_mode in ("in_call", "in_call_attendant", "in_call_copilot")
+        is_in_call = is_test_mode or persona_mode in ("in_call", "in_call_attendant", "in_call_copilot")
         if is_in_call and (not caller_number or caller_number.lower() in ("unknown", "कॉल", "caller")):
             for _dev_st in getattr(bridge_manager, "device_states", {}).values():
                 _ac = _dev_st.get("activeCall") if isinstance(_dev_st, dict) else None
@@ -3886,6 +4234,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "    - HOME / OFFICE EXACT DESTINATION: Aman Ji's verified Google Maps location (anshuka.in) is B-3/29, Gali No. 3, B-Block, Shahbad Dairy, Delhi 110042 (exact coordinates: 28.7426852, 77.0947874). Whenever anyone (delivery partner, guest, or Aman) asks for directions to home/office/anshuka, pass destination='28.7426852,77.0947874' (or 'B-3/29 Shahbad Dairy') so routing uses the exact verified pin.\n"
                 "    - If the caller (or Aman) provides their own location/landmark/coordinates (e.g. 'मैं हनुमान मंदिर मेन मार्केट पर हूँ, घर का रास्ता बताओ'), pass their location + area (e.g. 'Salasar Balaji Hanuman Mandir, Main Market, Shahbad Dairy, Delhi') as 'origin' or 'near_location'.\n"
                 "    - If they ask relative to Aman's live location (or omit origin), omit 'near_location'/'origin' so the tool automatically uses Aman's live GPS!\n"
+                "    - LIVE GPS LOCATION LINK ('send_location_capture_link'): Whenever a caller/delivery partner/applicant asks for exact directions or gets confused about landmarks, you CAN offer to send them a 1-tap Live Location SMS link! Set 'expires_in_minutes' intelligently based on the situation: 15–30 minutes if they are nearby (~15–30 mins away), 60–180 minutes if arriving later today, or 4320–5760 minutes (3–4 days, up to 10080 = 7 days) if they are arriving in 3–4 days, so they don't have to ask for a new link again!\n"
                 "    - EXPRESSIVE & CLEAR NAVIGATION STYLE: Speak directions warmly, expressively, and step-by-step in natural Hindi/Hinglish: (1) first confirm where they are standing right now, (2) give clear left/right/straight turns with approximate meters/minutes and real landmarks from the tool output (never guess or invent landmarks/parking, and never repeat the same sentence twice), and (3) mention the final destination clearly (B-3/29, Gali No. 3, B-Block, Shahbad Dairy) and offer to send the exact Google Maps pin link via 'send_sms' if needed.\n"
                 f"- CURRENT INDIAN STANDARD TIME (IST): {datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime('%A, %d %b %Y, %I:%M %p IST')}. Whenever anyone asks the current time or date, ALWAYS answer in Indian Standard Time (IST / UTC+5:30) and NEVER report server UTC time!\n"
                 "  * RAMAYANA & CULTURAL TONE FLEXIBILITY (रामायण मर्यादा लहजा व पूर्ण लचीलापन): Be genuinely flexible! Whenever Father (पिताजी) or any caller requests a specific speaking style — e.g. 'रामायण वाले लहजे में बात कीजिए' (Ramayana-era maryada style: 'प्रणाम पिताजी', 'आज्ञा दीजिए', 'श्री राम की कृपा से सब कुशल मंगल है', सौम्य एवं आदरपूर्ण संस्कारयुक्त हिंदी) or asks to be addressed a certain way ('आगे से मुझे पिताजी कह के बुलाइएगा') — IMMEDIATELY adopt that speaking style naturally AND save it via 'remember_caller_memory' (fact_key='preferred_tone' / 'preferred_address')!\n"
@@ -3911,6 +4260,13 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
             )
             if caller_ctx_block:
                 in_call_header += f"\n{caller_ctx_block}\n"
+            if is_test_mode:
+                in_call_header += (
+                    "\n[TEST MODE ACTIVE — SANDBOX]\n"
+                    "- You are in LIVE VOICE TEST MODE so Master Aman can test your conversation, Hindi clarity, and navigation in real time.\n"
+                    + (f"- Active Test Scenario: {test_scenario}\n" if test_scenario else "")
+                    + "- Treat external actions (SMS/hangup) as simulated in test mode.\n"
+                )
             if persona_mode == "in_call_copilot":
                 in_call_header += (
                     "- CO-PILOT PASSIVE MODE: Master Aman himself answered this call and is speaking. Stay COMPLETELY SILENT while he talks unless explicitly addressed or unmuted!\n"
@@ -4172,6 +4528,21 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                         "language": {"type": "STRING", "description": "'hi' (default Hindi instructions) or 'en' (English)"}
                     },
                     "required": ["destination"]
+                }
+            ),
+            types.FunctionDeclaration(
+                name="send_location_capture_link",
+                description="Sends a 1-tap Live GPS Location capture link via SMS to the caller so when they tap it, their live coordinates, current street/address, nearby stores, and exact turn-by-turn directions to Aman's home/office are pushed straight into the live call. Choose 'expires_in_minutes' intelligently based on their ETA (15-30 for nearby, 60-180 for today, 4320-5760 for 3-4 days, max 10080 = 7 days).",
+                behavior="NON_BLOCKING",
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "expires_in_minutes": {"type": "INTEGER", "description": "Link validity in minutes based on caller ETA (5 to 10080). E.g. 20 for 20-min delivery, 180 for 3 hours, 4320 for 3 days, 5760 for 4 days."},
+                        "reason": {"type": "STRING", "description": "Short reason for chosen expiry (e.g. 'Nearby delivery ~20 min', 'Courier arriving in 3 days')"},
+                        "travel_mode": {"type": "STRING", "description": "'WALK', 'TWO_WHEELER', 'DRIVE', or 'TRANSIT'"},
+                        "phone_number": {"type": "STRING", "description": "Optional caller phone number (defaults to current caller)"}
+                    },
+                    "required": ["expires_in_minutes"]
                 }
             ),
             types.FunctionDeclaration(
@@ -4569,6 +4940,8 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
         voice_switch_requested = False
         voice_switch_notice = ""
         recent_dialogue_turns: List[str] = []
+        live_session_holder: Dict[str, Any] = {"session": None}
+        live_event_loop = asyncio.get_running_loop()
 
         async def _run_live_voiceprint_check(pcm_snapshot: bytes, sess_obj: Any) -> None:
             nonlocal voiceprint_matched_name, voiceprint_matched_id
@@ -4617,6 +4990,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
         while True:
             voice_switch_requested = False
             async with _connect_with_no_interruption_fallback() as session:
+                live_session_holder["session"] = session
                 print(f"[GeminiLive Cloud Runner] Live session established (voice={voice_name}, mode={persona_mode}, caller={caller_number or 'none'})")
                 await websocket.send_text(json.dumps({"type": "session_established", "voiceName": voice_name, "personaMode": persona_mode}))
                 await websocket.send_text(json.dumps({"type": "ready", "voiceName": voice_name, "personaMode": persona_mode}))
@@ -4722,6 +5096,13 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                     target = raw_target if raw_target in ("all", "cellular", "session") else "all"
                     if target != "cellular" and end_call_triggered:
                         return {"status": "CALL_ENDING", "target": target, "reason": clean_reason, "already_scheduled": True}
+                    if is_test_mode:
+                        print(f"[GeminiLive TestMode] Simulated end_call (target={target}): {clean_reason}")
+                        try:
+                            await websocket.send_text(json.dumps({"type": "end_call", "reason": clean_reason, "target": target, "simulated": True}))
+                        except Exception:
+                            pass
+                        return {"status": "SIMULATED_IN_TEST_MODE", "target": target, "reason": clean_reason}
                     if target != "cellular":
                         end_call_triggered = True
                     print(f"[GeminiLive CallControl] AI requested end_call (target={target}): {clean_reason}")
@@ -4971,14 +5352,70 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 tool_payload = {"query": q, "results": search_results}
                                             elif c_name == "send_sms":
                                                 p_num = str(c_args.get("phone_number") or caller_number or "").strip()
-                                                sms_msg = str(c_args.get("message", "")).strip()
-                                                print(f"[GeminiLive SMS] Dispatching cellular SMS to '{p_num or 'current_caller'}': {sms_msg}")
-                                                await websocket.send_text(json.dumps({"type": "send_sms", "phoneNumber": p_num, "message": sms_msg}))
-                                                tool_payload = {
-                                                    "status": "SMS_DISPATCHED",
-                                                    "phone_number": p_num or "current_caller",
-                                                    "message": sms_msg
-                                                }
+                                                sms_msg = str(c_args.get("message") or "").strip()
+                                                if "maps.google" not in sms_msg.lower() and "28.7426852" not in sms_msg and any(k in sms_msg.lower() for k in ("location", "map", "address", "घर", "लोकेशन", "रास्ता")):
+                                                    sms_msg = f"{sms_msg}\nhttps://maps.google.com/?q=28.7426852,77.0947874".strip()
+                                                print(f"[GeminiLive SMS] Dispatching cellular SMS via bridge_manager to '{p_num or 'unknown'}': {sms_msg}")
+                                                if not p_num:
+                                                    tool_payload = {"success": False, "status": "SMS_FAILED", "error": "Caller phone number is unavailable for SMS."}
+                                                elif is_test_mode:
+                                                    try:
+                                                        await websocket.send_text(json.dumps({"type": "send_sms", "phoneNumber": p_num, "message": sms_msg, "simulated": True}))
+                                                    except Exception:
+                                                        pass
+                                                    tool_payload = {
+                                                        "success": True,
+                                                        "status": "SIMULATED_IN_TEST_MODE",
+                                                        "phone_number": p_num,
+                                                        "message": sms_msg,
+                                                    }
+                                                else:
+                                                    sms_res = await bridge_manager.send_command("SEND_SMS", {"phoneNumber": p_num, "message": sms_msg}, None, timeout_sec=6.0)
+                                                    sms_ok = isinstance(sms_res, dict) and sms_res.get("success", True) is not False and not sms_res.get("error")
+                                                    if not sms_ok:
+                                                        try:
+                                                            await websocket.send_text(json.dumps({"type": "send_sms", "phoneNumber": p_num, "message": sms_msg}))
+                                                        except Exception:
+                                                            pass
+                                                    tool_payload = {
+                                                        "success": bool(sms_ok),
+                                                        "status": "SMS_SENT" if sms_ok else "SMS_DISPATCH_ATTEMPTED",
+                                                        "phone_number": p_num,
+                                                        "message": sms_msg,
+                                                        "bridge_result": sms_res,
+                                                    }
+                                            elif c_name == "send_location_capture_link":
+                                                exp_mins = int(c_args.get("expires_in_minutes") or 30)
+                                                loc_reason = str(c_args.get("reason") or "").strip()
+                                                loc_tmode = str(c_args.get("travel_mode") or "WALK").strip()
+                                                p_num = str(c_args.get("phone_number") or caller_number or "").strip()
+                                                tok_info = _create_caller_loc_token(
+                                                    caller_number=p_num,
+                                                    expires_in_minutes=exp_mins,
+                                                    reason=loc_reason,
+                                                    travel_mode=loc_tmode,
+                                                    destination="28.7426852,77.0947874",
+                                                    session_holder=live_session_holder,
+                                                    event_loop=live_event_loop,
+                                                    is_test_mode=is_test_mode,
+                                                )
+                                                sms_body = (
+                                                    f"📍 अपनी लाइव लोकेशन और घर (B-3/29, Shahbad Dairy) तक का सटीक रास्ता देखने के लिए इस लिंक पर टैप करें:\n"
+                                                    f"{tok_info['url']}\n"
+                                                    f"(यह लिंक {tok_info['expiresLabelHi']} तक वैध है)"
+                                                )
+                                                if not p_num:
+                                                    tool_payload = {"success": False, "error": "Caller phone number unavailable.", **tok_info}
+                                                elif is_test_mode:
+                                                    try:
+                                                        await websocket.send_text(json.dumps({"type": "send_sms", "phoneNumber": p_num, "message": sms_body, "simulated": True}))
+                                                    except Exception:
+                                                        pass
+                                                    tool_payload = {"success": True, "status": "SIMULATED_IN_TEST_MODE", "phone_number": p_num, **tok_info}
+                                                else:
+                                                    sms_res = await bridge_manager.send_command("SEND_SMS", {"phoneNumber": p_num, "message": sms_body}, None, timeout_sec=6.0)
+                                                    sms_ok = isinstance(sms_res, dict) and sms_res.get("success", True) is not False and not sms_res.get("error")
+                                                    tool_payload = {"success": bool(sms_ok), "status": "SMS_SENT" if sms_ok else "SMS_FAILED", "phone_number": p_num, "bridge_result": sms_res, **tok_info}
                                             elif c_name == "lookup_caller_context":
                                                 target_c = str(c_args.get("caller_number", "") or caller_number).strip()
                                                 tool_payload = await asyncio.to_thread(resolve_in_call_caller_context, target_c, persona_mode)
