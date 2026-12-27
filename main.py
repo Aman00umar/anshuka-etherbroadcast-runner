@@ -2338,7 +2338,7 @@ def _geocode_place_text(
                 body["locationBias"] = {
                     "circle": {
                         "center": {"latitude": bias_lat, "longitude": bias_lng},
-                        "radius": 25000.0,
+                        "radius": 4000.0,
                     }
                 }
             r = requests.post(
@@ -3882,9 +3882,11 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "  * ALWAYS call 'get_live_location' immediately when anyone asks about location, movement, route, or whether Aman Ji is at home/office/bus/travelling, and explain naturally using the exact address (`knownPlace` / `address` / `googleMapsAddress`) rather than vague sector names (e.g., if at home say exact street/block address like B Block 3/29, Shahbad Dairy, New Delhi; if outside state the exact Google Maps street/locality/landmark and movement over last 10-15 minutes).\n"
                 "  * NEARBY PLACES & TURN-BY-TURN NAVIGATION / DIRECTIONS ('search_nearby_places', 'get_directions'):\n"
                 "    - You CAN search nearby places (hospitals, pharmacies, ATMs, petrol pumps, metro stations, restaurants, markets, landmarks) and calculate real Google Maps turn-by-turn directions, distance, and traffic-aware travel time!\n"
-                "    - If the caller (or Aman) provides their own location/landmark/coordinates (e.g. 'मैं पीतमपुरा मेट्रो पर हूँ, पास का अस्पताल या शाहबाद डेयरी का रास्ता बताओ'), pass their location as 'near_location' or 'origin' directly.\n"
+                "    - ALWAYS ASK TRAVEL MODE FIRST IF NOT STATED: Before giving turn-by-turn directions (especially to Home/Office at B-3/29, Gali No. 3, Shahbad Dairy), if the caller has NOT mentioned how they are travelling, politely ask in 1 short line: 'आप पैदल आ रहे हैं, बाइक/स्कूटी से हैं, या गाड़ी/कार से?' Then pass the exact 'travel_mode' ('WALK', 'TWO_WHEELER', or 'DRIVE') to 'get_directions'! Never assume 'DRIVE' for someone who might be walking, because car routing avoids narrow residential lanes (गली) and sends people toward outer roads/parking!\n"
+                "    - HOME / OFFICE EXACT DESTINATION: Aman Ji's verified Google Maps location (anshuka.in) is B-3/29, Gali No. 3, B-Block, Shahbad Dairy, Delhi 110042 (exact coordinates: 28.7426852, 77.0947874). Whenever anyone (delivery partner, guest, or Aman) asks for directions to home/office/anshuka, pass destination='28.7426852,77.0947874' (or 'B-3/29 Shahbad Dairy') so routing uses the exact verified pin.\n"
+                "    - If the caller (or Aman) provides their own location/landmark/coordinates (e.g. 'मैं हनुमान मंदिर मेन मार्केट पर हूँ, घर का रास्ता बताओ'), pass their location + area (e.g. 'Salasar Balaji Hanuman Mandir, Main Market, Shahbad Dairy, Delhi') as 'origin' or 'near_location'.\n"
                 "    - If they ask relative to Aman's live location (or omit origin), omit 'near_location'/'origin' so the tool automatically uses Aman's live GPS!\n"
-                "    - Speak directions clearly and naturally in 2–4 crisp landmark steps with distance & ETA (do NOT read 20 tiny turns mechanically), and offer to send the Google Maps link via 'send_sms' if useful.\n"
+                "    - EXPRESSIVE & CLEAR NAVIGATION STYLE: Speak directions warmly, expressively, and step-by-step in natural Hindi/Hinglish: (1) first confirm where they are standing right now, (2) give clear left/right/straight turns with approximate meters/minutes and real landmarks from the tool output (never guess or invent landmarks/parking, and never repeat the same sentence twice), and (3) mention the final destination clearly (B-3/29, Gali No. 3, B-Block, Shahbad Dairy) and offer to send the exact Google Maps pin link via 'send_sms' if needed.\n"
                 f"- CURRENT INDIAN STANDARD TIME (IST): {datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime('%A, %d %b %Y, %I:%M %p IST')}. Whenever anyone asks the current time or date, ALWAYS answer in Indian Standard Time (IST / UTC+5:30) and NEVER report server UTC time!\n"
                 "  * RAMAYANA & CULTURAL TONE FLEXIBILITY (रामायण मर्यादा लहजा व पूर्ण लचीलापन): Be genuinely flexible! Whenever Father (पिताजी) or any caller requests a specific speaking style — e.g. 'रामायण वाले लहजे में बात कीजिए' (Ramayana-era maryada style: 'प्रणाम पिताजी', 'आज्ञा दीजिए', 'श्री राम की कृपा से सब कुशल मंगल है', सौम्य एवं आदरपूर्ण संस्कारयुक्त हिंदी) or asks to be addressed a certain way ('आगे से मुझे पिताजी कह के बुलाइएगा') — IMMEDIATELY adopt that speaking style naturally AND save it via 'remember_caller_memory' (fact_key='preferred_tone' / 'preferred_address')!\n"
                 "  * Only protect sensitive OTPs/bank PINs/private client chats from unverified unknown third-party strangers.\n"
@@ -4729,8 +4731,13 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                         pass
 
                     async def _delayed_hangup_and_close(reason_text: str, close_ws: bool) -> None:
+                        # Wait until Gemini finishes its current speaking turn so the AI never cuts off mid-sentence
+                        wait_elapsed = 0.0
+                        while ai_currently_speaking and wait_elapsed < 8.0:
+                            await asyncio.sleep(0.25)
+                            wait_elapsed += 0.25
                         if target != "session":
-                            await asyncio.sleep(1.2 if target == "cellular" else 2.2)
+                            await asyncio.sleep(2.0 if target == "cellular" else 2.5)
                             try:
                                 res = await bridge_manager.hangup_cellular(reason_text)
                                 print(f"[GeminiLive CallControl] hangup_cellular result: {res}")
@@ -4963,7 +4970,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 search_results = await asyncio.to_thread(perform_instant_web_search, q)
                                                 tool_payload = {"query": q, "results": search_results}
                                             elif c_name == "send_sms":
-                                                p_num = str(c_args.get("phone_number", "")).strip()
+                                                p_num = str(c_args.get("phone_number") or caller_number or "").strip()
                                                 sms_msg = str(c_args.get("message", "")).strip()
                                                 print(f"[GeminiLive SMS] Dispatching cellular SMS to '{p_num or 'current_caller'}': {sms_msg}")
                                                 await websocket.send_text(json.dumps({"type": "send_sms", "phoneNumber": p_num, "message": sms_msg}))
@@ -5202,9 +5209,21 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 if not dest_raw:
                                                     tool_payload = {"success": False, "error": "Destination is required for directions."}
                                                 else:
+                                                    # Anchor local geocoding around Aman's verified Google Maps coordinates (Shahbad Dairy, Delhi)
+                                                    # or live phone GPS so ambiguous landmarks (e.g. 'Hanuman Mandir, Main Market') don't resolve elsewhere.
+                                                    home_lat, home_lng = 28.7426852, 77.0947874
+                                                    bias_lat, bias_lng = home_lat, home_lng
+                                                    if bridge_manager.location_history:
+                                                        try:
+                                                            last_pt = bridge_manager.location_history[-1]
+                                                            bias_lat = float(last_pt["latitude"])
+                                                            bias_lng = float(last_pt["longitude"])
+                                                        except Exception:
+                                                            pass
+
                                                     orig_pt: Optional[Dict[str, Any]] = None
                                                     if orig_raw:
-                                                        orig_pt = await asyncio.to_thread(_geocode_place_text, orig_raw)
+                                                        orig_pt = await asyncio.to_thread(_geocode_place_text, orig_raw, bias_lat, bias_lng)
                                                         if not orig_pt:
                                                             orig_pt = {"formattedAddress": orig_raw, "displayName": orig_raw}
                                                     else:
@@ -5240,12 +5259,26 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                             "error": "Starting origin is unknown and live phone GPS is unavailable. Ask the caller for their starting location/landmark.",
                                                         }
                                                     else:
-                                                        dest_pt = await asyncio.to_thread(
-                                                            _geocode_place_text,
-                                                            dest_raw,
-                                                            orig_pt.get("latitude"),
-                                                            orig_pt.get("longitude"),
+                                                        dest_lower = dest_raw.lower()
+                                                        is_home_or_office = any(
+                                                            kw in dest_lower
+                                                            for kw in ("home", "ghar", "घर", "office", "anshuka", "b-3/29", "b3/29", "b block 3/29", "aman's house", "aman ji's house")
                                                         )
+                                                        if is_home_or_office:
+                                                            dest_pt = {
+                                                                "latitude": home_lat,
+                                                                "longitude": home_lng,
+                                                                "formattedAddress": "B-3/29, Gali No. 3, B-Block, Shahbad Dairy, North West Delhi, Delhi - 110042, India",
+                                                                "displayName": "Aman Kumar (anshuka.in) - B-3/29, Shahbad Dairy",
+                                                                "source": "verified_google_maps_listing",
+                                                            }
+                                                        else:
+                                                            dest_pt = await asyncio.to_thread(
+                                                                _geocode_place_text,
+                                                                dest_raw,
+                                                                orig_pt.get("latitude") or bias_lat,
+                                                                orig_pt.get("longitude") or bias_lng,
+                                                            )
                                                         if not dest_pt:
                                                             dest_pt = {"formattedAddress": dest_raw, "displayName": dest_raw}
                                                         tool_payload = await asyncio.to_thread(
@@ -5428,9 +5461,6 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 turn_output_buffer = f"{turn_output_buffer}{sep}{out_chunk}"
                                             else:
                                                 turn_output_buffer = out_chunk
-                                            if not turn_end_call_triggered and _is_self_disconnect_phrase(turn_output_buffer):
-                                                turn_end_call_triggered = True
-                                                await _execute_end_call("AI announced call disconnect (transcription safety-net)", "all")
                                             if session_recorder is not None:
                                                 session_recorder.append_transcript("AI", out_chunk)
                                             await websocket.send_text(json.dumps({
