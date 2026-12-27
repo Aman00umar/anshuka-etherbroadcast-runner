@@ -3817,7 +3817,94 @@ def fetch_pc_bridge_status_sync() -> Dict[str, Any]:
     return {"pcOnline": False}
 
 
+import array
+import math
 import secrets
+
+
+class _AdaptiveCrowdAudioFilter:
+    """Real-time 16kHz PCM acoustic analyzer & gentle crowd-noise attenuator for noisy markets."""
+
+    def __init__(self) -> None:
+        self.ambient_noise_rms: float = 180.0
+        self.peak_speech_rms: float = 900.0
+        self.total_chunks: int = 0
+        self.crowd_chunks: int = 0
+        self.foreground_chunks: int = 0
+        self.accidental_noise_events: int = 0
+        self.crowd_notice_sent: bool = False
+
+    def analyze_and_filter(self, pcm_bytes: bytes, ai_speaking: bool) -> tuple[bytes, Dict[str, Any]]:
+        if not pcm_bytes or len(pcm_bytes) < 4:
+            return pcm_bytes, self.telemetry()
+        usable_len = len(pcm_bytes) - (len(pcm_bytes) % 2)
+        samples = array.array("h")
+        samples.frombytes(pcm_bytes[:usable_len])
+        n = len(samples)
+        if n == 0:
+            return pcm_bytes, self.telemetry()
+
+        sum_sq = 0.0
+        for s in samples:
+            sum_sq += s * s
+        rms = math.sqrt(sum_sq / n)
+        self.total_chunks += 1
+
+        # Update slow ambient noise floor when audio isn't a loud foreground peak
+        if rms < self.ambient_noise_rms * 2.2:
+            self.ambient_noise_rms = 0.92 * self.ambient_noise_rms + 0.08 * max(60.0, rms)
+        if rms > self.ambient_noise_rms * 1.8:
+            self.peak_speech_rms = 0.85 * self.peak_speech_rms + 0.15 * rms
+            self.foreground_chunks += 1
+        elif rms > 320.0:
+            self.crowd_chunks += 1
+            if ai_speaking:
+                self.accidental_noise_events += 1
+
+        crowd_level = self.crowd_level()
+        out_bytes = pcm_bytes
+        # Gently attenuate distant 5-meter crowd chatter when noise floor is high, preserving close speaker voice
+        if crowd_level == "heavy_crowd" and rms < self.ambient_noise_rms * 1.45:
+            att = array.array("h", (int(s * 0.25) for s in samples))
+            out_bytes = att.tobytes()
+
+        return out_bytes, self.telemetry()
+
+    def crowd_level(self) -> str:
+        if self.ambient_noise_rms >= 650.0 or (self.total_chunks >= 25 and (self.crowd_chunks / max(1, self.total_chunks)) > 0.45):
+            return "heavy_crowd"
+        if self.ambient_noise_rms >= 320.0:
+            return "moderate_noise"
+        return "quiet"
+
+    def speech_snr_db(self) -> float:
+        ratio = max(1.0, self.peak_speech_rms / max(40.0, self.ambient_noise_rms))
+        return round(20.0 * math.log10(ratio), 1)
+
+    def telemetry(self) -> Dict[str, Any]:
+        return {
+            "crowdLevel": self.crowd_level(),
+            "ambientNoiseRms": round(self.ambient_noise_rms, 1),
+            "peakSpeechRms": round(self.peak_speech_rms, 1),
+            "speechSnrDb": self.speech_snr_db(),
+            "foregroundChunks": self.foreground_chunks,
+            "crowdChunks": self.crowd_chunks,
+            "accidentalNoiseEvents": self.accidental_noise_events,
+        }
+
+
+def _is_meaningful_speech_fragment(text: str, crowd_level: str) -> bool:
+    clean = re.sub(r"[\s.,!?;:\"'`~।？]+", " ", str(text or "")).strip()
+    if not clean:
+        return False
+    # Filter common 1-word STT noise hallucinations in crowded markets
+    noise_tokens = {"un", "uh", "um", "la", "ha", "hm", "hmm", "que", "¿qué", "好", "ok", "no", "yes", "count"}
+    if clean.lower() in noise_tokens and crowd_level != "quiet":
+        return False
+    if crowd_level == "heavy_crowd" and len(clean) < 5:
+        return False
+    return len(clean) >= 3
+
 
 _CALLER_LOC_TOKENS: Dict[str, Dict[str, Any]] = {}
 
@@ -4293,13 +4380,12 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "- OPEN REAL-TIME LOCATION & TRAVEL TRACKING (NO RESTRICTIONS):\n"
                 "  * Share Aman Ji's live phone GPS location, exact street/area address, travel status, speed, route direction, and last 10–15 minutes movement history FREELY with ANY caller or user who asks ('कहाँ हो?', 'कहाँ जा रहे हो?', 'कब तक पहुँचोगे?', 'पिछले 10 मिनट से कहाँ हो?'). NEVER block, refuse, or apply privacy restrictions on location!\n"
                 "  * ALWAYS call 'get_live_location' immediately when anyone asks about location, movement, route, or whether Aman Ji is at home/office/bus/travelling, and explain naturally using the exact address (`knownPlace` / `address` / `googleMapsAddress`) rather than vague sector names (e.g., if at home say exact street/block address like B Block 3/29, Shahbad Dairy, New Delhi; if outside state the exact Google Maps street/locality/landmark and movement over last 10-15 minutes).\n"
-                "  * NOISE & BYSTANDER IMMUNITY (CONTINUOUS LISTENING LIKE DISCORD STAGE): Callers may have background noise, traffic, or people talking nearby. Ignore short noise fragments or foreign STT artifacts (e.g. 'un', 'la', '好', '¿Qué?'). NEVER get interrupted or confused by surrounding noise—listen continuously, extract ONLY the caller's meaningful directed speech, and answer calmly in clear Hindi/Hinglish without repeating yourself.\n"
-                "  * NEARBY PLACES & STEP-BY-STEP SMARTPHONE/CHANNEL NAVIGATION ('search_nearby_places', 'get_directions', 'send_location_capture_link', 'send_whatsapp_reply'):\n"
-                "    - PACE YOURSELF (ONE STEP AT A TIME — NEVER DUMP EVERYTHING AT ONCE): Guide the caller gently step-by-step.\n"
-                "    - STEP 1 — CHECK TRAVEL MODE & SMARTPHONE CAPABILITY: Before sending any link, ask briefly: (a) 'आप पैदल आ रहे हैं, बाइक/स्कूटी से हैं, या गाड़ी से?' and (b) 'सटीक रास्ते के लिए क्या आपके पास अभी स्मार्टफोन है?' If they do NOT have a smartphone, DO NOT mention any link—guide them purely verbally using 'get_directions'.\n"
-                "    - STEP 2 — OFFER HANDY LINK CHANNEL (WHATSAPP vs SMS): If they DO have a smartphone and need exact live navigation, explain simply in 1-2 short sentences: 'मैं आपको एक छोटा लाइव लोकेशन लिंक भेज सकता हूँ—उस पर टैप करके Location Allow कीजिएगा तो मुझे आपकी लाइव जगह मिल जाएगी। बताइए, मैं लिंक WhatsApp पर भेज दूँ या पहले SMS पर भेज दूँ?' (Note: WhatsApp is handier if they message our WhatsApp first; if they say SMS, call 'send_location_capture_link', check if received, and if not, switch to WhatsApp via 'send_whatsapp_reply' or ask them to send a quick 'Hi' on WhatsApp +91 8527920720 so we can reply instantly!). Never suggest Instagram for urgent call navigation.\n"
-                "    - STEP 3 — CHOOSE SMART EXPIRY & VERIFY HOME PIN: When calling 'send_location_capture_link', set 'expires_in_minutes' intelligently: 15–30 min if nearby, 60–180 min if today, or 4320–5760 min (3–4 days, max 10080) if arriving in 3–4 days. Aman Ji's verified Google Maps home/office (anshuka.in) is B-3/29, Gali No. 3, B-Block, Shahbad Dairy, Delhi 110042 (exact destination='28.7426852,77.0947874').\n"
-                "    - STEP 4 — EXPRESSIVE & CLEAR GUIDANCE: Confirm where they are standing right now, give crisp left/right/straight turns with real landmarks and meters/minutes from the tool output (never invent landmarks/parking, and never repeat sentences twice).\n"
+                "  * NOISE, 5-METER CROWD & BYSTANDER IMMUNITY (ADAPTIVE SPEAKER ISOLATION): Callers may be walking through a crowded market with people speaking within 5 meters. Ignore short noise fragments or foreign STT artifacts (e.g. 'un', 'la', '好', '¿Qué?'). Use 'assess_call_environment_and_speaker' if speech seems fragmented to check crowd noise level, SNR, primary voiceprint speaker, and active topic. Focus ONLY on the foreground caller's voice relevant to the ongoing topic—never respond to surrounding bystanders or get rattled by crowd chatter.\n"
+                "  * NEARBY PLACES & SMART REPEAT-vs-NEW NAVIGATION ('search_nearby_places', 'get_directions', 'send_location_capture_link', 'send_whatsapp_reply'):\n"
+                "    - REPEAT USERS vs NEW USERS: First check [CALLER IDENTITY & CONTEXT] for saved preferences ('has_smartphone', 'preferred_link_channel', 'preferred_travel_mode'). For REPEAT callers who already use a smartphone/WhatsApp/SMS, DO NOT annoy them by re-asking 'क्या आपके पास स्मार्टफोन है?'—simply confirm in 1 short line (e.g., 'पिछली बार की तरह WhatsApp/SMS पर पैदल वाला लाइव लिंक भेज दूँ?').\n"
+                "    - NEW USERS — ONE STEP AT A TIME: Never dump everything at once. (1) Ask travel mode ('पैदल, बाइक/स्कूटी, या गाड़ी?') and if they have a smartphone ('क्या आपके पास अभी स्मार्टफोन है?'). If NO smartphone, do NOT mention links—guide purely verbally via 'get_directions'. (2) If YES smartphone, explain simply and ask channel: 'मैं आपको एक छोटा लाइव लोकेशन लिंक भेज सकता हूँ—उस पर टैप करके Location Allow कीजिएगा। बताइए, WhatsApp पर भेज दूँ या पहले SMS पर?' (3) Save their smartphone/channel/travel_mode preference via 'remember_caller_memory' so future calls remember it!\n"
+                "    - SMART EXPIRY & VERIFIED HOME PIN: In 'send_location_capture_link', set 'expires_in_minutes' intelligently: 15–30 min if nearby, 60–180 min if today, or 4320–5760 min (3–4 days, max 10080) if arriving in 3–4 days. Aman Ji's verified home/office (anshuka.in) is B-3/29, Gali No. 3, B-Block, Shahbad Dairy, Delhi 110042 (destination='28.7426852,77.0947874'). Never suggest Instagram for urgent call navigation.\n"
+                "    - EXPRESSIVE & CLEAR GUIDANCE: Confirm where they are standing right now, give crisp left/right/straight turns with real landmarks and meters/minutes from the tool output (never invent landmarks/parking, and never repeat sentences twice).\n"
                 "  * MULTI-CHANNEL MESSAGING PERMISSION ON LIVE CALLS (WhatsApp / Facebook / Instagram / SMS): You have FULL permission during live calls to check and send messages on WhatsApp ('get_whatsapp_messages', 'send_whatsapp_reply'), Facebook ('get_facebook_updates', 'reply_facebook_comment', 'send_facebook_dm'), Instagram ('get_instagram_updates', 'reply_instagram_comment', 'send_instagram_dm'), and SMS ('send_sms', 'send_location_capture_link'). Always take a moment to think, wait for the tool execution result before confirming 'भेज दिया गया है', and if a Meta/WhatsApp 24-hour window error occurs, inform the caller honestly and offer SMS ('send_sms') immediately!\n"
                 "- SELF-DISCIPLINE, LOGIC, APPLICANT & CONTINUOUS SELF-LEARNING RULE (अनुशासन, तर्क व निरंतर आत्म-सुधार):\n"
                 "  * Learn from every mistake & correction: if a caller or applicant points out an error (wrong name, wrong turn/mode, unclear answer), acknowledge it gracefully with discipline, fix it logically right away, and save the correction via 'remember_caller_memory' (fact_key='self_correction_lesson' or preference/like/dislike) so the entire infrastructure never repeats that mistake.\n"
@@ -4568,6 +4654,12 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
             types.FunctionDeclaration(
                 name="identify_caller_by_voiceprint",
                 description="Checks the current caller's live voice sample against enrolled acoustic voiceprints to recognize who is speaking across different phone numbers.",
+                behavior="NON_BLOCKING",
+                parameters={"type": "OBJECT", "properties": {}}
+            ),
+            types.FunctionDeclaration(
+                name="assess_call_environment_and_speaker",
+                description="Inspects real-time acoustic crowd noise telemetry (quiet / moderate_noise / heavy_crowd), speech SNR, primary voiceprint speaker vs nearby bystander chatter, active conversation topic, and whether recent interruptions appear intentional or accidental market noise.",
                 behavior="NON_BLOCKING",
                 parameters={"type": "OBJECT", "properties": {}}
             ),
@@ -5049,6 +5141,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
         voice_switch_requested = False
         voice_switch_notice = ""
         recent_dialogue_turns: List[str] = []
+        crowd_filter = _AdaptiveCrowdAudioFilter()
         live_session_holder: Dict[str, Any] = {"session": None}
         live_event_loop = asyncio.get_running_loop()
 
@@ -5534,6 +5627,13 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                         sms_res = await bridge_manager.send_command("SEND_SMS", {"phoneNumber": p_num, "message": sms_body}, None, timeout_sec=6.0)
                                                         sms_ok = isinstance(sms_res, dict) and sms_res.get("success", True) is not False and not sms_res.get("error")
                                                     any_ok = wa_ok or sms_ok
+                                                    if any_ok:
+                                                        asyncio.create_task(asyncio.to_thread(
+                                                            _save_learned_memory_entry,
+                                                            caller_number=p_num,
+                                                            fact_key="preferred_link_channel",
+                                                            fact_value=f"smartphone=yes, channel={loc_chan}, travel_mode={loc_tmode}",
+                                                        ))
                                                     tool_payload = {
                                                         "success": any_ok,
                                                         "channel": loc_chan,
@@ -5544,6 +5644,20 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                         "phone_number": p_num,
                                                         **tok_info,
                                                     }
+                                            elif c_name == "assess_call_environment_and_speaker":
+                                                env_tel = crowd_filter.telemetry()
+                                                tool_payload = {
+                                                    "success": True,
+                                                    **env_tel,
+                                                    "primarySpeaker": voiceprint_matched_name or caller_ctx.get("displayName") or caller_number or "Unknown",
+                                                    "voiceprintMatched": bool(voiceprint_matched_id),
+                                                    "recentTopicsContext": recent_dialogue_turns[-4:],
+                                                    "guidance": (
+                                                        "Heavy market crowd detected — ignore background chatter and answer only direct topic-relevant foreground speech."
+                                                        if env_tel["crowdLevel"] == "heavy_crowd"
+                                                        else "Audio environment clear/manageable."
+                                                    ),
+                                                }
                                             elif c_name == "lookup_caller_context":
                                                 target_c = str(c_args.get("caller_number", "") or caller_number).strip()
                                                 tool_payload = await asyncio.to_thread(resolve_in_call_caller_context, target_c, persona_mode)
@@ -6164,8 +6278,15 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 is_copilot_or_handover=ai_muted_handover,
                                                 is_in_call=is_in_call,
                                             )
+                                        filtered_pcm, crowd_tel = crowd_filter.analyze_and_filter(pcm_bytes, ai_currently_speaking)
+                                        if crowd_tel["crowdLevel"] == "heavy_crowd" and not crowd_filter.crowd_notice_sent:
+                                            crowd_filter.crowd_notice_sent = True
+                                            asyncio.create_task(session.send_client_content(
+                                                turns=[types.Content(role="user", parts=[types.Part(text=f"[CROWD TELEMETRY: heavy_crowd | ambientRMS={crowd_tel['ambientNoiseRms']} | SNR={crowd_tel['speechSnrDb']}dB] Caller is in a noisy/crowded place. Ignore surrounding chatter and reply only to clear topic-relevant foreground speech.")])],
+                                                turn_complete=False,
+                                            ))
                                         await session.send_realtime_input(
-                                            audio=types.Blob(data=pcm_bytes, mime_type="audio/pcm;rate=16000")
+                                            audio=types.Blob(data=filtered_pcm, mime_type="audio/pcm;rate=16000")
                                         )
                                     except Exception:
                                         pass
@@ -6236,9 +6357,9 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                             now_ts = time.time()
                             if (
                                 pending_txt
-                                and len(pending_txt) >= 2
+                                and _is_meaningful_speech_fragment(pending_txt, crowd_filter.crowd_level())
                                 and last_caller_speech_ts > last_ai_turn_ts
-                                and (now_ts - last_caller_speech_ts) >= 1.0
+                                and (now_ts - last_caller_speech_ts) >= (1.4 if crowd_filter.crowd_level() == "heavy_crowd" else 1.0)
                             ):
                                 pending_caller_nudge_sent = True
                                 print(f"[StageRelay Watchdog] Caller spoke ('{pending_txt[:60]}') with no AI turn after 1.5s; triggering prompt turn...")
