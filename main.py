@@ -46,6 +46,11 @@ from typing import List, Optional, Dict, Any
 from PIL import Image, ImageDraw, ImageFont
 from audio_effects import build_mastered_broadcast_audio
 from audio_recorder import CloudSessionAudioRecorder
+from delhi_transit_live import (
+    enrich_transit_options_with_live_buses,
+    query_live_dtc_buses_for_route,
+    query_nearby_live_buses_at_location,
+)
 from device_bridge import (
     bridge_manager,
     fire_cloud_state_post,
@@ -2597,8 +2602,12 @@ def _extract_transit_route_option(route: Dict[str, Any], option_num: int) -> Dic
             loc_vals = transit.get("localizedValues") or {}
             dep_time = str(((loc_vals.get("departureTime") or {}).get("time") or {}).get("text") or "").strip()
             arr_time = str(((loc_vals.get("arrivalTime") or {}).get("time") or {}).get("text") or "").strip()
-            dep_stop = str((stop_det.get("departureStop") or {}).get("name") or "").strip()
-            arr_stop = str((stop_det.get("arrivalStop") or {}).get("name") or "").strip()
+            dep_stop_obj = stop_det.get("departureStop") or {}
+            arr_stop_obj = stop_det.get("arrivalStop") or {}
+            dep_latlng = ((dep_stop_obj.get("location") or {}).get("latLng") or {})
+            arr_latlng = ((arr_stop_obj.get("location") or {}).get("latLng") or {})
+            dep_stop = str(dep_stop_obj.get("name") or "").strip()
+            arr_stop = str(arr_stop_obj.get("name") or "").strip()
             line_short = str(line_info.get("nameShort") or line_info.get("name") or "").strip()
             headsign = str(transit.get("headsign") or "").strip()
             stop_count = transit.get("stopCount")
@@ -2613,8 +2622,12 @@ def _extract_transit_route_option(route: Dict[str, Any], option_num: int) -> Dic
                 "headsign": headsign,
                 "boardingStop": dep_stop,
                 "boardingTime": dep_time,
+                "boardingLat": dep_latlng.get("latitude"),
+                "boardingLng": dep_latlng.get("longitude"),
                 "alightingStop": arr_stop,
                 "alightingTime": arr_time,
+                "alightingLat": arr_latlng.get("latitude"),
+                "alightingLng": arr_latlng.get("longitude"),
                 "stopCount": stop_count,
                 "distance": _format_distance_text(float(st.get("distanceMeters") or 0)),
             })
@@ -2836,12 +2849,29 @@ def _compute_routes_google(
         "googleMapsDirectionsUrl": maps_dir_url,
     }
     if mode == "TRANSIT":
+        enrich_transit_options_with_live_buses(transit_options)
+        live_dtc: Optional[Dict[str, Any]] = None
+        if (
+            allowed_transit in ("BUS", "")
+            and isinstance(origin_point.get("latitude"), (int, float))
+            and isinstance(origin_point.get("longitude"), (int, float))
+            and isinstance(dest_point.get("latitude"), (int, float))
+            and isinstance(dest_point.get("longitude"), (int, float))
+        ):
+            live_dtc = query_live_dtc_buses_for_route(
+                float(origin_point["latitude"]),
+                float(origin_point["longitude"]),
+                float(dest_point["latitude"]),
+                float(dest_point["longitude"]),
+            )
         out_payload["transitPreference"] = allowed_transit or "ALL"
         out_payload["transitOptionsCount"] = len(transit_options)
         out_payload["transitOptions"] = transit_options
+        if live_dtc and live_dtc.get("success"):
+            out_payload["liveDtcBuses"] = live_dtc
         out_payload["scheduleNote"] = (
-            "Bus/metro timings shown are scheduled departures via Google Transit "
-            "(live DTC vehicle GPS tracking will activate once Delhi OTD API approval arrives)."
+            "Live DTC bus GPS positions & ETAs are powered by Delhi Transport Stack GTFS-RT (when approaching buses are found); "
+            "scheduled route timings come from Google Transit."
         )
     return out_payload
 
@@ -3940,6 +3970,21 @@ def extract_structured_tool_payload(tool_name: str, payload: Dict[str, Any]) -> 
                     "badge": badge[:20],
                     "timestamp": "",
                 })
+    elif tool_name == "get_live_dtc_buses":
+        buses = payload.get("approachingBuses") or []
+        summary = f"लाइव {len(buses)} DTC बसें आ रही हैं" if buses else "अभी नज़दीकी स्टॉप पर लाइव अप्रोचिंग बस नहीं दिखी"
+        for b in buses[:4]:
+            if isinstance(b, dict):
+                ev_tag = " EV" if b.get("isElectric") else ""
+                eta_txt = f"~{b.get('etaMinutes')} min" if b.get("etaMinutes") else ""
+                stops_txt = f"{b.get('stopsAway')} स्टॉप दूर" if b.get("stopsAway") is not None else ""
+                sub_parts = [p for p in [f"अभी: {b.get('currentStop')}" if b.get("currentStop") else "", f"चढ़ें: {b.get('boardingStop')}" if b.get("boardingStop") else "", f"उतरें: {b.get('alightingStop')}" if b.get("alightingStop") else ""] if p]
+                items.append({
+                    "title": f"बस {b.get('busNumber')}{ev_tag} ({b.get('vehicleNumber', '')}) • {eta_txt}".strip(" •"),
+                    "subtitle": " | ".join(sub_parts)[:120] or stops_txt,
+                    "badge": stops_txt[:20] or "LIVE GPS",
+                    "timestamp": "",
+                })
     elif tool_name in ("get_directions", "navigateGoogleMapsRoute", "getGoogleMapsDirections"):
         tot_d = str(payload.get("totalDistance") or "")
         tot_t = str(payload.get("totalDuration") or "")
@@ -4679,7 +4724,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "    - NEW USERS — ONE STEP AT A TIME: Never dump everything at once. (1) Ask travel mode ('पैदल, बाइक/स्कूटी, या गाड़ी?') and if they have a smartphone ('क्या आपके पास अभी स्मार्टफोन है?'). If NO smartphone, do NOT mention links—guide purely verbally via 'get_directions'. (2) If YES smartphone, explain simply and ask channel: 'मैं आपको एक छोटा लाइव लोकेशन लिंक भेज सकता हूँ—उस पर टैप करके Location Allow कीजिएगा। बताइए, WhatsApp पर भेज दूँ या पहले SMS पर?' (3) Save their smartphone/channel/travel_mode preference via 'remember_caller_memory' so future calls remember it!\n"
                 "    - SMART EXPIRY & VERIFIED HOME PIN: In 'send_location_capture_link', set 'expires_in_minutes' intelligently: 15–30 min if nearby, 60–180 min if today, or 4320–5760 min (3–4 days, max 10080) if arriving in 3–4 days. Aman Ji's verified home/office (anshuka.in) is B-3/29, Gali No. 3, B-Block, Shahbad Dairy, Delhi 110042 (destination='28.7426852,77.0947874'). Never suggest Instagram for urgent call navigation.\n"
                 "    - EXPRESSIVE & CLEAR GUIDANCE: Confirm where they are standing right now, give crisp left/right/straight turns with real landmarks and meters/minutes from the tool output (never invent landmarks/parking, and never repeat sentences twice).\n"
-                "    - PUBLIC TRANSPORT / DTC BUS & METRO NAVIGATION ('get_directions' with travel_mode='TRANSIT'): Whenever Aman Ji or a caller asks for DTC bus, city bus, or metro from their live location (or a given stop/place) to a destination, call 'get_directions' with travel_mode='TRANSIT' and transit_mode='BUS' (for DTC/bus) or 'SUBWAY' (for metro) or omit transit_mode for combined options. Clearly speak: (1) nearest boarding stop & walk distance from where they stand, (2) upcoming bus/metro numbers, direction headsign & scheduled departure times from 'transitOptions', (3) any transfer stop, and (4) number of stops & exact alighting stop where they must get off! Mention honestly that times are DTC/Google Transit scheduled times (until live OTD bus GPS is connected).\n"
+                "    - PUBLIC TRANSPORT / DTC BUS & METRO NAVIGATION ('get_live_dtc_buses', 'get_directions' with travel_mode='TRANSIT'): Whenever Aman Ji or a caller asks for DTC bus, city bus, or metro from their live location (or a given stop/place) to a destination, call 'get_live_dtc_buses' (for live real-time Delhi GTFS-RT bus GPS locations, vehicle numbers, and ETAs!) AND/OR 'get_directions' with travel_mode='TRANSIT' and transit_mode='BUS' (for DTC/bus, which also includes live approaching DTC buses + multi-leg schedules) or 'SUBWAY' (for metro). Clearly speak: (1) nearest boarding stop & walk distance from where they stand, (2) live approaching DTC bus numbers, vehicle ID (e.g. EV/AC), which stop the bus is currently at, and live ETA in minutes (or scheduled departure times if no live bus is approaching right now), (3) any transfer stop, and (4) number of stops & exact alighting stop where they must get off!\n"
                 "  * MULTI-CHANNEL MESSAGING PERMISSION ON LIVE CALLS (WhatsApp / Facebook / Instagram / SMS): You have FULL permission during live calls to check and send messages on WhatsApp ('get_whatsapp_messages', 'send_whatsapp_reply'), Facebook ('get_facebook_updates', 'reply_facebook_comment', 'send_facebook_dm'), Instagram ('get_instagram_updates', 'reply_instagram_comment', 'send_instagram_dm'), and SMS ('send_sms', 'send_location_capture_link'). Always take a moment to think, wait for the tool execution result before confirming 'भेज दिया गया है', and if a Meta/WhatsApp 24-hour window error occurs, inform the caller honestly and offer SMS ('send_sms') immediately!\n"
                 "- SELF-DISCIPLINE, LOGIC, APPLICANT & CONTINUOUS SELF-LEARNING RULE (अनुशासन, तर्क व निरंतर आत्म-सुधार):\n"
                 "  * Learn from every mistake & correction: if a caller or applicant points out an error (wrong name, wrong turn/mode, unclear answer), acknowledge it gracefully with discipline, fix it logically right away, and save the correction via 'remember_caller_memory' (fact_key='self_correction_lesson' or preference/like/dislike) so the entire infrastructure never repeats that mistake.\n"
@@ -4747,7 +4792,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "  * YouTube Channel & Comments: call 'get_youtube_updates' (checks video visibility private/unlisted/public and recent comments), 'reply_youtube_comment' (posts reply directly), and 'set_youtube_video_privacy' (publishes videos to 'public').\n"
                 "  * Google Contacts & Drive Memory: call 'sync_google_contacts' to refresh caller-ID contacts from Google Contacts, and call 'search_drive_knowledge' whenever Aman asks about documents, files, or background details indexed from Google Drive.\n"
                 "  * Rooted SIM Call Summaries & Voice Recordings (Jio or ANY rooted SIM): call 'get_rooted_call_summaries' whenever Aman asks what calls Rahu attended or asks for call summaries/recordings.\n"
-                "  * Live Location, Travel, Nearby Places & Turn-by-Turn / DTC Bus Navigation: call 'get_live_location' for Aman's live GPS & movement summary, 'analyze_owner_location_patterns' for Home/Office zones, 'search_nearby_places' for nearby hospitals/pharmacies/ATMs/metro/markets around Aman or a given place, and 'get_directions' for real Google Maps routes (including travel_mode='TRANSIT', transit_mode='BUS' for DTC bus numbers, boarding stop, scheduled arrival/departure times, stop count, and exact alighting stop from Aman's live GPS).\n"
+                "  * Live Location, Travel, Nearby Places & Turn-by-Turn / Live DTC Bus Navigation: call 'get_live_location' for Aman's live GPS & movement summary, 'analyze_owner_location_patterns' for Home/Office zones, 'search_nearby_places' for nearby hospitals/pharmacies/ATMs/metro/markets around Aman or a given place, 'get_live_dtc_buses' for REAL-TIME live GPS tracking of approaching Delhi DTC/DIMTS buses (current stop, stops away, live ETA, boarding stop, and exact alighting stop), and 'get_directions' for real Google Maps routes (including travel_mode='TRANSIT', transit_mode='BUS').\n"
                 "  * SutraDev Headless Coding Engine (UI-less conversational engineering): call 'sutradev_get_status', 'sutradev_execute_tool' (read_file / apply_patch / run_shell with automatic pre-write checkpoints), 'sutradev_verify_build', or 'sutradev_rollback_checkpoint' whenever Aman asks to inspect code, build/fix features, verify tests, or roll back changes.\n"
                 "  * Voice Switching ('switch_voice'): Your default voice is Male ('Puck'). Whenever Master Aman or a caller asks you to change/switch your voice (e.g., 'आवाज़ बदलो', 'दूसरी मेल वॉइस में बोलो', 'फीमेल वॉइस में बोलो', 'heavy/deep voice रखो', 'Charon/Fenrir/Orus/Aoede वॉइस लगाओ'), IMMEDIATELY call 'switch_voice'.\n"
                 "  * Scheduled Callbacks / Timers (1 hour, 2 hours, etc.) & Calling Aman's Secondary Number: call 'schedule_recall' (supports delivery_mode='in_app' or 'cellular_sim' + target_phone) OR 'call_owner_phone' for an immediate SIM call to Aman's alternate number.\n"
@@ -4981,6 +5026,19 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                         "open_now": {"type": "BOOLEAN", "description": "Set true to filter only places currently open"}
                     },
                     "required": ["query"]
+                }
+            ),
+            types.FunctionDeclaration(
+                name="get_live_dtc_buses",
+                description="Fetches REAL-TIME live GPS positions of approaching Delhi DTC / DIMTS buses from Delhi Transport Stack GTFS-RT around Aman's live location (or a given origin stop/address). If 'destination' is provided, filters only direct buses heading toward that destination and returns bus number, vehicle ID, current stop, stops away, live ETA in minutes, boarding stop, and exact alighting stop. If 'destination' is omitted, lists all live buses approaching the nearest stops right now.",
+                behavior="NON_BLOCKING",
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "destination": {"type": "STRING", "description": "Optional destination place/address/landmark (e.g. 'Kashmiri Gate ISBT'). Omit to see all live buses approaching nearby stops."},
+                        "origin": {"type": "STRING", "description": "Optional starting place/stop or 'lat,lng'. Omit to automatically use Aman's live phone GPS."},
+                        "radius_meters": {"type": "INTEGER", "description": "Stop search radius in meters (default: 1200)"}
+                    }
                 }
             ),
             types.FunctionDeclaration(
@@ -6277,6 +6335,53 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                     5,
                                                     only_open,
                                                 )
+                                            elif c_name == "get_live_dtc_buses":
+                                                dest_raw = str(c_args.get("destination") or "").strip()
+                                                orig_raw = str(c_args.get("origin") or "").strip()
+                                                rad_m = int(c_args.get("radius_meters") or 1200)
+                                                home_lat, home_lng = 28.7426852, 77.0947874
+                                                bias_lat, bias_lng = home_lat, home_lng
+                                                if bridge_manager.location_history:
+                                                    try:
+                                                        last_pt = bridge_manager.location_history[-1]
+                                                        bias_lat = float(last_pt["latitude"])
+                                                        bias_lng = float(last_pt["longitude"])
+                                                    except Exception:
+                                                        pass
+                                                orig_pt: Optional[Dict[str, Any]] = None
+                                                if orig_raw:
+                                                    orig_pt = await asyncio.to_thread(_geocode_place_text, orig_raw, bias_lat, bias_lng)
+                                                else:
+                                                    owner_gps = await _resolve_owner_gps_point()
+                                                    if owner_gps and owner_gps.get("latitude") is not None and owner_gps.get("longitude") is not None:
+                                                        orig_pt = owner_gps
+                                                if not orig_pt or orig_pt.get("latitude") is None or orig_pt.get("longitude") is None:
+                                                    tool_payload = {
+                                                        "success": False,
+                                                        "error": "Live GPS location or origin stop is required to check approaching DTC buses.",
+                                                    }
+                                                else:
+                                                    o_lat = float(orig_pt["latitude"])
+                                                    o_lng = float(orig_pt["longitude"])
+                                                    if dest_raw:
+                                                        dest_pt = await asyncio.to_thread(_geocode_place_text, dest_raw, o_lat, o_lng)
+                                                        if not dest_pt or dest_pt.get("latitude") is None or dest_pt.get("longitude") is None:
+                                                            tool_payload = {"success": False, "error": f"Could not resolve destination '{dest_raw}'."}
+                                                        else:
+                                                            d_lat = float(dest_pt["latitude"])
+                                                            d_lng = float(dest_pt["longitude"])
+                                                            live_res = await asyncio.to_thread(query_live_dtc_buses_for_route, o_lat, o_lng, d_lat, d_lng, rad_m)
+                                                            if live_res.get("approachingCount", 0) == 0:
+                                                                # Also compute Google Transit options (for multi-leg / scheduled buses)
+                                                                g_res = await asyncio.to_thread(_compute_routes_google, orig_pt, dest_pt, "TRANSIT", "hi", "BUS")
+                                                                live_res["googleTransitFallback"] = g_res.get("transitOptions") or []
+                                                            live_res["origin"] = orig_pt.get("formattedAddress") or orig_pt.get("displayName")
+                                                            live_res["destination"] = dest_pt.get("formattedAddress") or dest_pt.get("displayName")
+                                                            tool_payload = live_res
+                                                    else:
+                                                        near_res = await asyncio.to_thread(query_nearby_live_buses_at_location, o_lat, o_lng, rad_m)
+                                                        near_res["origin"] = orig_pt.get("formattedAddress") or orig_pt.get("displayName")
+                                                        tool_payload = near_res
                                             elif c_name in ("get_directions", "navigateGoogleMapsRoute", "getGoogleMapsDirections"):
                                                 dest_raw = str(c_args.get("destination") or "").strip()
                                                 orig_raw = str(c_args.get("origin") or "").strip()
