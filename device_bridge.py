@@ -106,6 +106,7 @@ class CloudDeviceBridgeManager:
         self.mobile_events_sockets: Set[WebSocket] = set()
         self.standby_live_sockets: Set[WebSocket] = set()
         self.recent_call_logs: List[Dict[str, Any]] = []
+        self.outbound_call_ledger: List[Dict[str, Any]] = []
         self.recent_server_recordings: List[Dict[str, Any]] = []
         self.truth_events: List[Dict[str, Any]] = []
         self.scheduled_callbacks: List[Dict[str, Any]] = []
@@ -130,6 +131,7 @@ class CloudDeviceBridgeManager:
                 data = json.load(f)
             if isinstance(data, dict):
                 self.recent_call_logs = list(data.get("recent_call_logs") or [])[:MAX_CALL_LOGS]
+                self.outbound_call_ledger = list(data.get("outbound_call_ledger") or [])[:100]
                 self.recent_server_recordings = list(data.get("recent_server_recordings") or [])[:30]
                 self.scheduled_callbacks = list(data.get("scheduled_callbacks") or [])[:30]
                 self.truth_events = list(data.get("truth_events") or [])[:MAX_TRUTH_EVENTS]
@@ -151,6 +153,7 @@ class CloudDeviceBridgeManager:
         try:
             payload = {
                 "recent_call_logs": self.recent_call_logs[:MAX_CALL_LOGS],
+                "outbound_call_ledger": self.outbound_call_ledger[:100],
                 "recent_server_recordings": self.recent_server_recordings[:30],
                 "scheduled_callbacks": self.scheduled_callbacks[:30],
                 "truth_events": self.truth_events[:MAX_TRUTH_EVENTS],
@@ -772,6 +775,7 @@ class CloudDeviceBridgeManager:
             state["activeCall"] = {
                 "channel": msg.get("channel") or "cellular",
                 "caller": msg.get("caller") or "Unknown",
+                "direction": "inbound",
                 "ringing": True,
                 "aiAttended": False,
                 "startedAt": now_ms,
@@ -779,6 +783,22 @@ class CloudDeviceBridgeManager:
                 "turns": [],
             }
             print(f"[CloudBridge:{device_id}] Incoming {state['activeCall']['channel']} call from {state['activeCall']['caller']}")
+        elif m_type == "OUTBOUND_DIALING":
+            state["callState"] = "DIALING"
+            caller_val = str(msg.get("caller") or "Unknown")
+            goal_val = str(msg.get("goal") or "").strip()
+            state["activeCall"] = {
+                "channel": msg.get("channel") or "cellular",
+                "caller": caller_val,
+                "direction": "outbound",
+                "goal": goal_val,
+                "ringing": True,
+                "aiAttended": bool(goal_val),
+                "startedAt": now_ms,
+                "durationSeconds": 0,
+                "turns": [],
+            }
+            print(f"[CloudBridge:{device_id}] Outbound dialing {caller_val}")
         elif m_type == "CALL_ANSWERED":
             state["callState"] = "IN_CALL"
             by_who = msg.get("by", "AI")
@@ -787,6 +807,7 @@ class CloudDeviceBridgeManager:
                 active = {
                     "channel": msg.get("channel") or "cellular",
                     "caller": msg.get("caller") or "Unknown",
+                    "direction": msg.get("direction") or "inbound",
                     "ringing": False,
                     "aiAttended": by_who == "AI",
                     "startedAt": now_ms,
@@ -795,6 +816,8 @@ class CloudDeviceBridgeManager:
                 }
                 state["activeCall"] = active
             else:
+                if msg.get("caller") and active.get("caller") in (None, "", "Unknown"):
+                    active["caller"] = str(msg.get("caller"))
                 active["ringing"] = False
                 active["aiAttended"] = by_who == "AI"
             if msg.get("micMode"):
@@ -817,20 +840,41 @@ class CloudDeviceBridgeManager:
         elif m_type == "CALL_ENDED":
             state["callState"] = "IDLE"
             active = state.get("activeCall")
-            if isinstance(active, dict):
-                duration_sec = max(1, round((now_ms - int(active.get("startedAt", now_ms))) / 1000))
+            msg_caller = str(msg.get("caller") or "").strip()
+            if isinstance(active, dict) or (msg_caller and msg_caller.lower() != "unknown"):
+                act = active if isinstance(active, dict) else {}
+                caller_val = (
+                    msg_caller if (msg_caller and msg_caller.lower() != "unknown")
+                    else str(act.get("caller") or "Unknown")
+                )
+                fallback_dur = max(0, round((now_ms - int(act.get("startedAt", now_ms))) / 1000)) if act else 0
+                duration_sec = int(msg["durationSeconds"]) if isinstance(msg.get("durationSeconds"), (int, float)) else fallback_dur
+                connected_flag = bool(msg["connected"]) if isinstance(msg.get("connected"), bool) else (duration_sec > 0)
+                direction_val = str(msg.get("direction") or act.get("direction") or "inbound")
+                reason_val = str(msg.get("reason") or ("completed" if connected_flag else "unanswered")).strip()
                 record = {
                     "id": f"call_{now_ms}",
                     "deviceId": device_id,
-                    "caller": active.get("caller", "Unknown"),
-                    "channel": active.get("channel", "cellular"),
+                    "caller": caller_val,
+                    "channel": act.get("channel") or msg.get("channel") or "cellular",
+                    "direction": direction_val,
+                    "connected": connected_flag,
+                    "goal": str(act.get("goal") or ""),
+                    "outcome": reason_val,
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                     "durationSeconds": duration_sec,
-                    "turnsCount": len(active.get("turns", [])),
-                    "transcript": active.get("turns", []),
+                    "turnsCount": len(act.get("turns", [])),
+                    "transcript": act.get("turns", []),
                     "handledBy": "Render Cloud Runner",
                 }
                 self._persist_call_record(record)
+                if direction_val == "outbound":
+                    self.update_outbound_outcome(
+                        phone_number=caller_val,
+                        connected=connected_flag,
+                        duration_seconds=duration_sec,
+                        outcome=reason_val,
+                    )
             state["activeCall"] = None
             print(f"[CloudBridge:{device_id}] Call ended")
         elif m_type == "CALL_RECORDING_READY":
@@ -847,13 +891,25 @@ class CloudDeviceBridgeManager:
                 for track_name in ("ai", "user", "client", "call_line"):
                     audio_tracks[f"remote_{track_name}"] = f"https://anshuka.in/api/live/recording/audio?sessionId={rec_sid}&track={track_name}"
 
-            matched = next((c for c in self.recent_call_logs if c.get("deviceId") == device_id and not c.get("recordingSessionId")), None)
+            matched = (
+                next((c for c in self.recent_call_logs if c.get("deviceId") == device_id and not c.get("recordingSessionId")), None)
+                or (next((c for c in self.recent_call_logs if c.get("recordingSessionId") == rec_sid), None) if rec_sid else None)
+            )
             if matched:
                 matched["recordingSessionId"] = rec_sid
-                matched["audioTracks"] = audio_tracks
+                matched["audioTracks"] = {**(matched.get("audioTracks") or {}), **audio_tracks}
                 if tracks_summary:
                     matched["tracksSummary"] = tracks_summary
+                if msg.get("callerNumber") and str(msg.get("callerNumber")).lower() != "unknown" and matched.get("caller") in (None, "", "Unknown"):
+                    matched["caller"] = str(msg.get("callerNumber"))
+                if msg.get("direction"):
+                    matched["direction"] = str(msg.get("direction"))
                 self._persist_call_record(matched, prepend=False)
+                self.update_outbound_outcome(
+                    phone_number=str(matched.get("caller") or ""),
+                    recording_session_id=rec_sid,
+                    duration_seconds=int(msg.get("durationSeconds") or matched.get("durationSeconds") or 0),
+                )
             elif rec_sid:
                 record = {
                     "id": f"call_{now_ms}",
@@ -1026,13 +1082,17 @@ class CloudDeviceBridgeManager:
                                 "transcript": record.get("transcript") or [],
                                 "metadata": {
                                     "deviceId": record.get("deviceId"),
+                                    "direction": record.get("direction"),
+                                    "connected": record.get("connected"),
+                                    "goal": record.get("goal") or None,
+                                    "outcome": record.get("outcome") or None,
                                     "recordingSessionId": record.get("recordingSessionId"),
                                     "audioTracks": record.get("audioTracks"),
                                     "handledBy": record.get("handledBy") or "Render Cloud Runner",
                                 },
                             },
                         },
-                        timeout=6,
+                        timeout=10,
                     )
                 except Exception as pc_err:
                     print(f"[CloudBridge] PC relational memory sync notice: {pc_err}")
@@ -1042,6 +1102,78 @@ class CloudDeviceBridgeManager:
             loop.run_in_executor(None, _sync_worker)
         except RuntimeError:
             pass
+
+    def record_outbound_dial(
+        self,
+        phone_number: str,
+        contact_name: str = "",
+        goal: str = "",
+        purpose: str = "",
+        source: str = "cloud_runner",
+    ) -> Dict[str, Any]:
+        now_ms = int(time.time() * 1000)
+        entry = {
+            "id": f"dial_{now_ms}",
+            "phoneNumber": str(phone_number or "").strip(),
+            "phoneNormalized": self._last10(phone_number),
+            "contactName": str(contact_name or "").strip() or str(phone_number or "").strip(),
+            "goal": str(goal or "").strip(),
+            "purpose": str(purpose or goal or "").strip(),
+            "direction": "outbound",
+            "source": source,
+            "startedAtMs": now_ms,
+            "startedAtIso": datetime.now(timezone.utc).isoformat(),
+            "startedAtIST": _ist_time_str(),
+            "connected": False,
+            "durationSeconds": 0,
+            "outcome": "dialed_ringing",
+            "recordingSessionId": "",
+        }
+        self.outbound_call_ledger.insert(0, entry)
+        del self.outbound_call_ledger[100:]
+        self._save_persisted_state()
+        return entry
+
+    def update_outbound_outcome(
+        self,
+        phone_number: str = "",
+        connected: Optional[bool] = None,
+        duration_seconds: Optional[int] = None,
+        outcome: Optional[str] = None,
+        recording_session_id: Optional[str] = None,
+    ) -> None:
+        target10 = self._last10(phone_number)
+        now_ms = int(time.time() * 1000)
+        for item in self.outbound_call_ledger:
+            if recording_session_id and item.get("recordingSessionId") == recording_session_id:
+                matched = True
+            else:
+                matched = bool(
+                    target10
+                    and item.get("phoneNormalized") == target10
+                    and abs(now_ms - int(item.get("startedAtMs") or 0)) <= 5 * 60 * 1000
+                )
+            if matched:
+                if connected is not None:
+                    item["connected"] = bool(connected)
+                if duration_seconds is not None and int(duration_seconds) > int(item.get("durationSeconds") or 0):
+                    item["durationSeconds"] = int(duration_seconds)
+                if outcome:
+                    item["outcome"] = str(outcome)
+                if recording_session_id:
+                    item["recordingSessionId"] = str(recording_session_id)
+                self._save_persisted_state()
+                break
+
+    async def query_device_call_log(self, limit: int = 30, target_device_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        try:
+            res = await self.send_command("QUERY_CALL_LOG", {"limit": max(1, min(100, int(limit)))}, target_device_id, timeout_sec=5.0)
+            calls = res.get("calls") if isinstance(res, dict) else None
+            if isinstance(calls, list):
+                return calls
+        except Exception as err:
+            print(f"[CloudBridge] QUERY_CALL_LOG notice: {err}")
+        return []
 
     async def send_command(
         self,
@@ -1426,6 +1558,13 @@ async def telephony_dial(body: DialBody):
     clean = "".join(ch for ch in body.phoneNumber if ch.isdigit() or ch in "+*#")
     if not clean:
         raise HTTPException(status_code=400, detail="Valid phoneNumber is required")
+    bridge_manager.record_outbound_dial(
+        phone_number=clean,
+        contact_name=body.contactName or "",
+        goal=body.goal or "",
+        purpose=body.purpose or body.goal or "",
+        source="pc_cloud_relay",
+    )
     res = await bridge_manager.send_command("DIAL_CALL", {
         "phoneNumber": clean,
         "goal": body.goal or body.purpose or "",

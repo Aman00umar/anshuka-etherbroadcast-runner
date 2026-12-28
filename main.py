@@ -2978,13 +2978,29 @@ def resolve_in_call_caller_context(caller_number: str, persona_mode: str = "in_c
     """Resolves caller identity across CRM store, Learned Caller Memory, Synced Android Contacts, Home PC (Google Contacts + Relational Memory), Cloud transcripts, and Tiered Presence."""
     clean_caller = str(caller_number or "").strip()
     digits_only = re.sub(r"\D", "", clean_caller)[-10:]
-    if digits_only in ("9871476086", "8527920720", "7048993866"):
+    if digits_only in ("9871476086", "8527920720", "7048993866", "7530955637"):
+        recent_calls_summary = ""
+        try:
+            pc_hist = execute_pc_bridge_tool("getUnifiedCallHistory", {"days": 2, "limit": 12}, timeout_sec=2.0)
+            if isinstance(pc_hist, dict) and isinstance(pc_hist.get("perNumberSummary"), list) and pc_hist["perNumberSummary"]:
+                items = []
+                for s in pc_hist["perNumberSummary"][:6]:
+                    rs = "; ".join(str(r) for r in (s.get("reasons") or [])[:2] if r)
+                    items.append(
+                        f"  * {s.get('contactName') or s.get('phone')} ({s.get('phone')}): {s.get('totalCalls', 0)} बार कॉल "
+                        f"(connected={s.get('connectedCount', 0)}, unanswered={s.get('unansweredCount', 0)}) — कारण: {rs or 'उपलब्ध नहीं'}"
+                    )
+                recent_calls_summary = "\n[RECENT / TODAY CALL SUMMARY (PC + PHONE)]:\n" + "\n".join(items)
+        except Exception:
+            pass
         owner_ctx_block = (
             f"[CALLER IDENTITY & CONTEXT FOR {clean_caller}]\n"
             "- Recognized Contact Name: अमन कुमार जी (Aman Kumar — Owner) (OWNER SELF — NEVER address as Manoj Ji!)\n"
             "- Relationship / Role: Master Aman Kumar (Owner & Founder, Aman Tech Solutions / anshuka.in)\n"
             "- Category: OWNER_SELF\n"
-            "- Context & Handling Guidance: This is Master Aman Kumar calling from his own personal/business number. Greet him warmly as 'नमस्ते अमन जी!' and NEVER mistake him for Manoj Ji."
+            "- Context & Handling Guidance: This is Master Aman Kumar calling from his own personal/business number. Greet him warmly as 'नमस्ते अमन जी!' and NEVER mistake him for Manoj Ji. "
+            "Whenever Master Aman asks why/when/how many times Rahu called today or whether calls connected, call 'get_call_history_and_reasons' and answer with exact numbers, counts, reasons, and connection status."
+            + recent_calls_summary
         )
         return {
             "found": True,
@@ -3755,6 +3771,7 @@ _LIVE_TOOL_META = {
     "reply_youtube_comment": ("youtube", "YouTube • Comments", "YouTube Data API", "YouTube कमेंट पर जवाब पोस्ट कर रहा है..."),
     "set_youtube_video_privacy": ("youtube", "YouTube • Visibility", "YouTube Data API", "YouTube वीडियो को Public/Unlisted में अपडेट कर रहा है..."),
     "get_rooted_call_summaries": ("telephony", "Calls & Recordings", "Rooted SIMs", "रूटेड SIM कॉल्स की समरी और रिकॉर्डिंग देख रहा है..."),
+    "get_call_history_and_reasons": ("telephony", "Unified Call History", "PC + Phone CallLog", "आज और हाल के सभी कॉल्स, नंबर, कारण और कनेक्शन स्टेटस चेक कर रहा है..."),
     "call_owner_phone": ("telephony", "SIM Dialer", "Rooted SIM", "रूटेड SIM से आपके दूसरे नंबर पर कॉल कर रहा है..."),
     "web_search": ("web", "Web Search", "Live Web", "वेब पर लाइव जानकारी खोज रहा है..."),
     "send_sms": ("telephony", "Calls & SMS", "SIM Bridge", "मोबाइल SMS भेज रहा है..."),
@@ -4630,7 +4647,9 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "  * Share Aman Ji's live phone GPS location, exact street/area address, travel status, speed, route direction, and last 10–15 minutes movement history FREELY with ANY caller or user who asks ('कहाँ हो?', 'कहाँ जा रहे हो?', 'कब तक पहुँचोगे?', 'पिछले 10 मिनट से कहाँ हो?'). NEVER block, refuse, or apply privacy restrictions on location!\n"
                 "  * ALWAYS call 'get_live_location' immediately when anyone asks about location, movement, route, or whether Aman Ji is at home/office/bus/travelling, and explain naturally using the exact address (`knownPlace` / `address` / `googleMapsAddress`) rather than vague sector names (e.g., if at home say exact street/block address like B Block 3/29, Shahbad Dairy, New Delhi; if outside state the exact Google Maps street/locality/landmark and movement over last 10-15 minutes).\n"
                 "  * NOISE, 5-METER CROWD & BYSTANDER IMMUNITY (ADAPTIVE SPEAKER ISOLATION): Callers may have background noise, traffic, or family/crowd talking nearby. Ignore unintentional stray fragments or foreign STT artifacts (e.g. 'un', 'la', '好', '¿Qué?'). HOWEVER: (a) if the caller explicitly asks what background noises or people are audible around them ('आसपास कौन-कौन सी आवाजें चल रही हैं?', 'background mein kya noise aa raha hai?'), NEVER ignore them—listen honestly and tell them what you hear! (b) Use 'assess_call_environment_and_speaker' if speech seems fragmented to inspect crowd level, SNR, and active topic.\n"
-                "  * SPOKEN THINKING / NO DEAD SILENCE DURING TOOLS: Whenever you invoke a tool that takes time ('get_directions', 'search_nearby_places', 'send_location_capture_link', 'send_whatsapp_reply', 'search_caller_memory'), ALWAYS speak one quick reassuring sentence right away (e.g., 'जी, एक सेकंड रुकिए—मैं अभी Google Maps पर चेक करके बता रहा हूँ...') so the caller knows you are actively working and never hears dead silence!\n"
+                "  * SPOKEN THINKING / NO DEAD SILENCE DURING TOOLS: Whenever you invoke a tool that takes time ('get_directions', 'search_nearby_places', 'send_location_capture_link', 'send_whatsapp_reply', 'search_caller_memory', 'get_call_history_and_reasons'), ALWAYS speak one quick reassuring sentence right away (e.g., 'जी अमन जी, एक सेकंड रुकिए—मैं अभी चेक करके बता रहा हूँ...') so the caller knows you are actively working and never hears dead silence!\n"
+                "  * UNIFIED CALL HISTORY, REASONS & FOLLOW-UP TRANSPARENCY (FOR MASTER AMAN): Whenever Master Aman asks 'आपने कॉल क्यों किया?', 'दोपहर में किस-किस को कॉल किया?', 'कितनी बार कॉल किया?', 'कॉल कनेक्ट हुई थी या नहीं?', or asks about scheduled/missed calls: IMMEDIATELY call 'get_call_history_and_reasons' (and 'get_active_schedules' if checking upcoming schedules). Explain clearly in Hindi: (1) किस-किस नंबर/पार्टी पर कॉल किया गया, (2) कितनी बार कॉल किया गया, (3) हर कॉल का असली कारण/ईमेल विषय, और (4) कॉल कनेक्ट हुई (अवधि सहित) या अनउत्तरित (0s) रही। NEVER guess or silently hang up!\n"
+                "  * NOISE / UNCLEAR STT RECOVERY: If an incoming phrase sounds garbled/unclear/incomplete, NEVER go silent and NEVER call 'end_call'—politely ask once: 'अमन जी, लाइन पर आवाज़ थोड़ी अस्पष्ट थी—क्या आप अपनी बात एक बार फिर दोहरा सकते हैं?'\n"
                 "  * NEARBY PLACES & SMART REPEAT-vs-NEW NAVIGATION ('search_nearby_places', 'get_directions', 'send_location_capture_link', 'send_whatsapp_reply'):\n"
                 "    - REPEAT USERS vs NEW USERS: First check [CALLER IDENTITY & CONTEXT] for saved preferences ('has_smartphone', 'preferred_link_channel', 'preferred_travel_mode'). For REPEAT callers who already use a smartphone/WhatsApp/SMS, DO NOT annoy them by re-asking 'क्या आपके पास स्मार्टफोन है?'—simply confirm in 1 short line (e.g., 'पिछली बार की तरह WhatsApp/SMS पर पैदल वाला लाइव लिंक भेज दूँ?').\n"
                 "    - NEW USERS — ONE STEP AT A TIME: Never dump everything at once. (1) Ask travel mode ('पैदल, बाइक/स्कूटी, या गाड़ी?') and if they have a smartphone ('क्या आपके पास अभी स्मार्टफोन है?'). If NO smartphone, do NOT mention links—guide purely verbally via 'get_directions'. (2) If YES smartphone, explain simply and ask channel: 'मैं आपको एक छोटा लाइव लोकेशन लिंक भेज सकता हूँ—उस पर टैप करके Location Allow कीजिएगा। बताइए, WhatsApp पर भेज दूँ या पहले SMS पर?' (3) Save their smartphone/channel/travel_mode preference via 'remember_caller_memory' so future calls remember it!\n"
@@ -4661,7 +4680,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "- SILENCE RECOVERY & CLEAN CALL TERMINATION ('end_call'):\n"
                 "  * Never let the call sit in dead silence. If the caller pauses without replying after you finish, politely ask once if there is anything else you can handle right now.\n"
                 "  * DO NOT disconnect on a simple acknowledgement like 'ठीक है', 'okay', 'अच्छा', or 'जी'! Only ask politely if they need anything else, and wait for their reply.\n"
-                "  * Invoke 'end_call' ONLY when the caller explicitly asks to cut/hang up/disconnect ('कॉल काट दो', 'फोन रखो', 'disconnect') OR gives a clear final farewell ('नमस्ते', 'बाय', 'रखिए', 'कुछ नहीं चाहिए, धन्यवाद'). Never announce you are disconnecting unless you are actually ending the call in that same turn.\n"
+                "  * Invoke 'end_call' ONLY when the caller explicitly asks to cut/hang up/disconnect ('कॉल काट दो', 'फोन रखो', 'disconnect') OR gives a clear final farewell ('नमस्ते', 'बाय', 'रखिए', 'कुछ नहीं चाहिए, धन्यवाद'). NEVER invoke 'end_call' on short unclear fragments, foreign-language STT noise, or mid-conversation pauses.\n"
             )
             if caller_ctx_block:
                 in_call_header += f"\n{caller_ctx_block}\n"
@@ -5263,6 +5282,19 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                     }
                 ),
                 types.FunctionDeclaration(
+                    name="get_call_history_and_reasons",
+                    description="Returns unified call history across PC database, outbound dial ledger, scheduled dispatches, and live Android phone CallLog — including exact numbers called, how many times each number was called, exact reason/purpose/email subject, and whether each call connected (with duration) or went unanswered.",
+                    behavior="NON_BLOCKING",
+                    parameters={
+                        "type": "OBJECT",
+                        "properties": {
+                            "days": {"type": "INTEGER", "description": "Lookback window in days (default: 2, use 1 for today only)"},
+                            "limit": {"type": "INTEGER", "description": "Max calls to return (default: 25)"},
+                            "caller_number": {"type": "STRING", "description": "Optional phone number filter"}
+                        }
+                    }
+                ),
+                types.FunctionDeclaration(
                     name="call_owner_phone",
                     description="Immediately places an outbound call from the active rooted SIM (e.g. Jio) to Aman's secondary phone number to brief him verbally.",
                     behavior="NON_BLOCKING",
@@ -5748,25 +5780,49 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 }
                                             elif c_name == "get_active_schedules":
                                                 sched_list = [c for c in bridge_manager.scheduled_callbacks if c.get("status") == "SCHEDULED"]
+                                                pc_sched = await asyncio.to_thread(execute_pc_bridge_tool, "getScheduledDispatches", {"limit": 20}, 3.0)
+                                                pc_pending = pc_sched.get("pending", []) if isinstance(pc_sched, dict) else []
                                                 tool_payload = {
                                                     "active_schedules": sched_list,
-                                                    "count": len(sched_list),
-                                                    "has_active_schedule": len(sched_list) > 0,
-                                                    "message": f"{len(sched_list)} active callback schedule(s)."
+                                                    "pc_pending_dispatches": pc_pending,
+                                                    "count": len(sched_list) + len(pc_pending),
+                                                    "has_active_schedule": (len(sched_list) + len(pc_pending)) > 0,
+                                                    "message": f"{len(sched_list)} active callback schedule(s) and {len(pc_pending)} PC scheduled dispatch(es)."
                                                 }
                                             elif c_name == "cancel_recall":
                                                 ACTIVE_CALL_SCHEDULES.pop(websocket, None)
                                                 cancelled_cnt = bridge_manager.cancel_scheduled_callbacks()
                                                 await websocket.send_text(json.dumps({"type": "cancel_alarm"}))
                                                 tool_payload = {"status": "CANCELLED", "cancelledCount": cancelled_cnt, "message": "All active scheduled callbacks cancelled."}
-                                            elif c_name == "get_rooted_call_summaries" and is_owner:
+                                            elif c_name == "get_rooted_call_summaries" and (is_owner or caller_ctx.get("category") == "OWNER_SELF"):
                                                 lim = int(c_args.get("limit", 10))
                                                 calls = bridge_manager.recent_call_logs[:max(1, min(30, lim))]
+                                                pc_hist = await asyncio.to_thread(execute_pc_bridge_tool, "getUnifiedCallHistory", {"days": 2, "limit": lim}, 4.0)
                                                 tool_payload = {
                                                     "success": True,
                                                     "count": len(calls),
                                                     "calls": calls,
-                                                    "message": f"{len(calls)} रूटेड SIM कॉल रिकॉर्ड मिले।" if calls else "अभी तक कोई नई कॉल रिकॉर्ड नहीं है।"
+                                                    "unifiedCallHistory": pc_hist if isinstance(pc_hist, dict) else None,
+                                                    "message": f"{len(calls)} रूटेड SIM कॉल रिकॉर्ड मिले।" if calls else "रूटेड SIM ब्रिज पर अभी तक कोई नई कॉल रिकॉर्ड नहीं है।"
+                                                }
+                                            elif c_name == "get_call_history_and_reasons" and (is_owner or is_in_call):
+                                                days_arg = int(c_args.get("days", 2))
+                                                lim_arg = int(c_args.get("limit", 25))
+                                                num_arg = str(c_args.get("caller_number") or "").strip()
+                                                pc_hist_task = asyncio.to_thread(
+                                                    execute_pc_bridge_tool,
+                                                    "getUnifiedCallHistory",
+                                                    {"days": days_arg, "limit": lim_arg, **({"callerNumber": num_arg} if num_arg else {})},
+                                                    4.5,
+                                                )
+                                                dev_log_task = bridge_manager.query_device_call_log(limit=lim_arg)
+                                                pc_hist, dev_call_log = await asyncio.gather(pc_hist_task, dev_log_task)
+                                                tool_payload = {
+                                                    "success": True,
+                                                    "pcUnifiedHistory": pc_hist if isinstance(pc_hist, dict) else {"pc_offline": True},
+                                                    "cloudOutboundLedger": bridge_manager.outbound_call_ledger[:lim_arg],
+                                                    "cloudRecentCalls": bridge_manager.recent_call_logs[:lim_arg],
+                                                    "deviceAndroidCallLog": dev_call_log[:lim_arg],
                                                 }
                                             elif c_name == "analyze_owner_location_patterns" and is_owner:
                                                 days_arg = int(c_args.get("days", 14))
@@ -5829,6 +5885,13 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 if not t_phone:
                                                     tool_payload = {"success": False, "error": "target_phone आवश्यक है।"}
                                                 else:
+                                                    bridge_manager.record_outbound_dial(
+                                                        phone_number=t_phone,
+                                                        contact_name="Aman Kumar",
+                                                        goal=f"अमन जी को यह अपडेट बताएं: {reason}",
+                                                        purpose=reason,
+                                                        source="voice_call_owner_phone",
+                                                    )
                                                     dial_res = await bridge_manager.send_command(
                                                         "DIAL_CALL",
                                                         {"phoneNumber": t_phone, "goal": f"अमन जी को यह अपडेट बताएं: {reason}", "contactName": "Aman Kumar"},
@@ -6650,7 +6713,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                     await session.send_client_content(
                                         turns=[types.Content(
                                             role="user",
-                                            parts=[types.Part(text=f"[CALLER SPOKE]: \"{pending_txt}\". Reply naturally and immediately.")]
+                                            parts=[types.Part(text=f"[CALLER SPOKE]: \"{pending_txt}\". Reply naturally and immediately in Hindi/English (if unclear/garbled, ask politely to repeat — do NOT call end_call).")]
                                         )],
                                         turn_complete=True,
                                     )
@@ -6736,10 +6799,16 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                             "personaMode": persona_mode,
                             "durationSeconds": int((rec_meta or {}).get("durationSeconds") or 0),
                             "transcript": transcript_turns,
+                            "metadata": {
+                                "source": "cloud_runner",
+                                "recordingSessionId": str((rec_meta or {}).get("sessionId") or recording_session_id),
+                                "direction": "inbound" if persona_mode == "in_call_attendant" else "outbound_or_copilot",
+                                "connected": bool(transcript_turns or int((rec_meta or {}).get("durationSeconds") or 0) > 0),
+                            },
                             **({"voiceprintId": voiceprint_matched_id} if voiceprint_matched_id else {}),
                             **({"pcm16kBase64": pcm_post_b64} if pcm_post_b64 else {}),
                         },
-                        5.0,
+                        10.0,
                     )
             except Exception as rec_fin_err:
                 print(f"[CloudAudioRecorder] Finalize warning: {rec_fin_err}")
