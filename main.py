@@ -48,11 +48,14 @@ from audio_effects import build_mastered_broadcast_audio
 from audio_recorder import CloudSessionAudioRecorder
 from device_bridge import (
     bridge_manager,
+    fire_cloud_state_post,
+    get_cloud_state,
     get_device_bridge_secret,
     handle_device_adb_ws,
     handle_device_bridge_ws,
     handle_mobile_events_ws,
     mobile_router,
+    post_cloud_state,
     render_telephony_dashboard_html,
     require_bridge_auth,
     telephony_router,
@@ -2055,6 +2058,7 @@ _LEARNED_MEMORY_TMP = "/tmp/rahu_learned_caller_memory.json"
 _LEARNED_MEMORY_LOCK = threading.RLock()
 _LEARNED_MEMORY_CACHE: Dict[str, Dict[str, Any]] = {}
 _LEARNED_MEMORY_LOADED = False
+_CLOUD_MEMORY_HYDRATED = False
 
 
 def _normalize_last10(phone: str) -> str:
@@ -2063,7 +2067,8 @@ def _normalize_last10(phone: str) -> str:
 
 
 def _load_learned_memory() -> Dict[str, Dict[str, Any]]:
-    global _LEARNED_MEMORY_LOADED
+    global _LEARNED_MEMORY_LOADED, _CLOUD_MEMORY_HYDRATED
+    need_cloud = False
     with _LEARNED_MEMORY_LOCK:
         if not _LEARNED_MEMORY_LOADED:
             merged: Dict[str, Dict[str, Any]] = {}
@@ -2082,6 +2087,19 @@ def _load_learned_memory() -> Dict[str, Dict[str, Any]]:
                         pass
             _LEARNED_MEMORY_CACHE.update(merged)
             _LEARNED_MEMORY_LOADED = True
+        need_cloud = not _CLOUD_MEMORY_HYDRATED
+    if need_cloud:
+        d1_res = get_cloud_state("/caller-memory", timeout_sec=4.0)
+        with _LEARNED_MEMORY_LOCK:
+            _CLOUD_MEMORY_HYDRATED = True
+            entries = (d1_res or {}).get("entries") if isinstance(d1_res, dict) else None
+            if isinstance(entries, dict):
+                for k, v in entries.items():
+                    if isinstance(v, dict):
+                        prev = _LEARNED_MEMORY_CACHE.get(k) or {}
+                        if int(v.get("updatedAt") or 0) >= int(prev.get("updatedAt") or 0):
+                            _LEARNED_MEMORY_CACHE[k] = v
+    with _LEARNED_MEMORY_LOCK:
         return dict(_LEARNED_MEMORY_CACHE)
 
 
@@ -2127,13 +2145,14 @@ def _save_learned_memory_entry(
         mem[key] = existing
         _LEARNED_MEMORY_CACHE[key] = existing
         snapshot_json = json.dumps(mem, ensure_ascii=False, indent=2)
-    # Disk flush outside lock so caller memory never blocks/deadlocks
+    # Disk + Cloudflare D1 flush outside lock so caller memory never blocks/deadlocks
     for path in (_LEARNED_MEMORY_TMP, _LEARNED_MEMORY_FILE):
         try:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(snapshot_json)
         except Exception:
             pass
+    fire_cloud_state_post("/caller-memory", {"key": key, "entry": existing})
     return existing
 
 
@@ -2981,16 +3000,21 @@ def resolve_in_call_caller_context(caller_number: str, persona_mode: str = "in_c
     if digits_only in ("9871476086", "8527920720", "7048993866", "7530955637"):
         recent_calls_summary = ""
         try:
-            pc_hist = execute_pc_bridge_tool("getUnifiedCallHistory", {"days": 2, "limit": 12}, timeout_sec=2.0)
-            if isinstance(pc_hist, dict) and isinstance(pc_hist.get("perNumberSummary"), list) and pc_hist["perNumberSummary"]:
+            d1_hist = get_cloud_state("/call-ledger", {"days": 2, "limit": 15}, timeout_sec=2.5)
+            hist_src = d1_hist if (isinstance(d1_hist, dict) and d1_hist.get("perNumberSummary")) else None
+            if not hist_src:
+                hist_src = execute_pc_bridge_tool("getUnifiedCallHistory", {"days": 2, "limit": 12}, timeout_sec=1.5)
+            if isinstance(hist_src, dict) and isinstance(hist_src.get("perNumberSummary"), list) and hist_src["perNumberSummary"]:
                 items = []
-                for s in pc_hist["perNumberSummary"][:6]:
+                for s in hist_src["perNumberSummary"][:6]:
                     rs = "; ".join(str(r) for r in (s.get("reasons") or [])[:2] if r)
+                    num_disp = s.get("phoneNumber") or s.get("phone") or s.get("phoneNormalized") or ""
+                    attempts_disp = s.get("attempts") if s.get("attempts") is not None else s.get("totalCalls", 0)
                     items.append(
-                        f"  * {s.get('contactName') or s.get('phone')} ({s.get('phone')}): {s.get('totalCalls', 0)} बार कॉल "
+                        f"  * {s.get('displayName') or s.get('contactName') or num_disp} ({num_disp}): {attempts_disp} बार कॉल "
                         f"(connected={s.get('connectedCount', 0)}, unanswered={s.get('unansweredCount', 0)}) — कारण: {rs or 'उपलब्ध नहीं'}"
                     )
-                recent_calls_summary = "\n[RECENT / TODAY CALL SUMMARY (PC + PHONE)]:\n" + "\n".join(items)
+                recent_calls_summary = "\n[RECENT / TODAY CALL SUMMARY (24x7 CLOUD D1 + PHONE)]:\n" + "\n".join(items)
         except Exception:
             pass
         owner_ctx_block = (
@@ -5780,14 +5804,23 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 }
                                             elif c_name == "get_active_schedules":
                                                 sched_list = [c for c in bridge_manager.scheduled_callbacks if c.get("status") == "SCHEDULED"]
-                                                pc_sched = await asyncio.to_thread(execute_pc_bridge_tool, "getScheduledDispatches", {"limit": 20}, 3.0)
+                                                d1_sched_task = asyncio.to_thread(get_cloud_state, "/scheduled-calls", {"status": "SCHEDULED", "limit": 30}, 3.0)
+                                                pc_sched_task = asyncio.to_thread(execute_pc_bridge_tool, "getScheduledDispatches", {"limit": 20}, 2.5)
+                                                d1_sched, pc_sched = await asyncio.gather(d1_sched_task, pc_sched_task)
+                                                d1_pending = d1_sched.get("pending", []) if isinstance(d1_sched, dict) else []
                                                 pc_pending = pc_sched.get("pending", []) if isinstance(pc_sched, dict) else []
+                                                merged_sched: Dict[str, Any] = {}
+                                                for row in (d1_pending + pc_pending):
+                                                    if isinstance(row, dict) and row.get("id"):
+                                                        merged_sched[str(row["id"])] = row
+                                                all_pending = list(merged_sched.values())
                                                 tool_payload = {
                                                     "active_schedules": sched_list,
+                                                    "cloud_scheduled_dispatches": all_pending,
                                                     "pc_pending_dispatches": pc_pending,
-                                                    "count": len(sched_list) + len(pc_pending),
-                                                    "has_active_schedule": (len(sched_list) + len(pc_pending)) > 0,
-                                                    "message": f"{len(sched_list)} active callback schedule(s) and {len(pc_pending)} PC scheduled dispatch(es)."
+                                                    "count": len(sched_list) + len(all_pending),
+                                                    "has_active_schedule": (len(sched_list) + len(all_pending)) > 0,
+                                                    "message": f"{len(sched_list)} active callback schedule(s) and {len(all_pending)} 24x7 scheduled dispatch(es)."
                                                 }
                                             elif c_name == "cancel_recall":
                                                 ACTIVE_CALL_SCHEDULES.pop(websocket, None)
@@ -5809,16 +5842,29 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 days_arg = int(c_args.get("days", 2))
                                                 lim_arg = int(c_args.get("limit", 25))
                                                 num_arg = str(c_args.get("caller_number") or "").strip()
+                                                d1_hist_task = asyncio.to_thread(
+                                                    get_cloud_state,
+                                                    "/call-ledger",
+                                                    {"days": days_arg, "limit": lim_arg, **({"phone": num_arg} if num_arg else {})},
+                                                    3.5,
+                                                )
                                                 pc_hist_task = asyncio.to_thread(
                                                     execute_pc_bridge_tool,
                                                     "getUnifiedCallHistory",
                                                     {"days": days_arg, "limit": lim_arg, **({"callerNumber": num_arg} if num_arg else {})},
-                                                    4.5,
+                                                    3.5,
                                                 )
                                                 dev_log_task = bridge_manager.query_device_call_log(limit=lim_arg)
-                                                pc_hist, dev_call_log = await asyncio.gather(pc_hist_task, dev_log_task)
+                                                d1_hist, pc_hist, dev_call_log = await asyncio.gather(d1_hist_task, pc_hist_task, dev_log_task)
+                                                primary_hist = d1_hist if (isinstance(d1_hist, dict) and d1_hist.get("totalCalls", 0) > 0) else (pc_hist if isinstance(pc_hist, dict) else (d1_hist or {}))
                                                 tool_payload = {
                                                     "success": True,
+                                                    "source": "cloudflare_d1_24x7_plus_phone",
+                                                    "totalCalls": primary_hist.get("totalCalls", 0) if isinstance(primary_hist, dict) else 0,
+                                                    "connectedCalls": primary_hist.get("connectedCalls", 0) if isinstance(primary_hist, dict) else 0,
+                                                    "unansweredCalls": primary_hist.get("unansweredCalls", 0) if isinstance(primary_hist, dict) else 0,
+                                                    "perNumberSummary": primary_hist.get("perNumberSummary", []) if isinstance(primary_hist, dict) else [],
+                                                    "cloudD1UnifiedHistory": d1_hist if isinstance(d1_hist, dict) else {"d1_unavailable": True},
                                                     "pcUnifiedHistory": pc_hist if isinstance(pc_hist, dict) else {"pc_offline": True},
                                                     "cloudOutboundLedger": bridge_manager.outbound_call_ledger[:lim_arg],
                                                     "cloudRecentCalls": bridge_manager.recent_call_logs[:lim_arg],
@@ -6813,10 +6859,315 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
             except Exception as rec_fin_err:
                 print(f"[CloudAudioRecorder] Finalize warning: {rec_fin_err}")
 
+_IST_TZ = timezone(timedelta(hours=5, minutes=30))
+_CLOUD_TICK_LOCK = asyncio.Lock()
+_LAST_CLOUD_GMAIL_SCAN_TS = 0.0
+_OWNER_OWN_NUMBERS_10 = {"7048993866", "8527920720", "7530955637", "9871476086"}
+_OWNER_SELF_EMAILS = {"tejshah7530955637@gmail.com", "aman@anshuka.in", "contact@anshuka.in"}
+
+
+def _ist_business_slot() -> Dict[str, Any]:
+    now_ist = datetime.now(_IST_TZ)
+    mins = now_ist.hour * 60 + now_ist.minute
+    is_business = (10 * 60) <= mins <= (18 * 60 + 30)
+    target = now_ist.replace(hour=10, minute=30, second=0, microsecond=0)
+    if mins >= (10 * 60 + 30):
+        target = target + timedelta(days=1)
+    return {
+        "isBusinessHours": is_business,
+        "next1030Ms": int(target.timestamp() * 1000),
+        "istIso": now_ist.isoformat(),
+    }
+
+
+def _extract_external_phones(text: str) -> List[str]:
+    candidates = re.findall(r"(?:\+91[\s-]*)?[6-9]\d{9}\b", text or "")
+    out: List[str] = []
+    seen = set()
+    for raw in candidates:
+        last10 = re.sub(r"\D", "", raw)[-10:]
+        if len(last10) == 10 and last10 not in _OWNER_OWN_NUMBERS_10 and last10 not in seen:
+            seen.add(last10)
+            out.append(f"+91{last10}")
+    return out
+
+
+def _triage_business_email_goal(sender: str, subject: str, body: str, phone: str) -> Optional[Dict[str, str]]:
+    """Uses Gemini Flash Lite to verify genuine external business inquiry and craft exact non-hallucinated call goal."""
+    combined = f"{subject}\n{body}".lower()
+    if any(k in combined for k in ("otp", "one time password", "verification code", "statement", "newsletter", "unsubscribe")):
+        if not any(w in combined for w in ("call", "quote", "order", "requirement", "inquiry", "enquiry", "demo", "discuss")):
+            return None
+    api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+    if api_key:
+        try:
+            prompt = (
+                "You are Rahu AI for Aman Tech Solutions (anshuka.in). Analyze this incoming email and decide if it is a genuine "
+                "external business inquiry / vendor / order / partnership email requesting communication (NOT automated alert, bank notice, or self-note).\n"
+                f"From: {sender}\nSubject: {subject}\nBody:\n{body[:1800]}\nPhone found: {phone}\n\n"
+                "Respond STRICTLY in JSON: "
+                "{\"shouldCall\": true|false, \"classification\": \"BUSINESS_OPPORTUNITY\"|\"CUSTOMER_INQUIRY\"|\"INFORMATIONAL\", "
+                "\"contactName\": \"short name\", \"callGoalHi\": \"1 concise Hindi instruction anchored ONLY to facts in Subject/Body; NEVER invent hardware/sensors if not mentioned\"}"
+            )
+            r = requests.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={api_key}",
+                json={
+                    "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                    "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
+                },
+                timeout=8,
+            )
+            if r.ok:
+                txt = ((((r.json().get("candidates") or [{}])[0].get("content") or {}).get("parts") or [{}])[0].get("text") or "").strip()
+                parsed = json.loads(txt)
+                if not parsed.get("shouldCall"):
+                    return None
+                goal_hi = str(parsed.get("callGoalHi") or "").strip()
+                if goal_hi:
+                    return {
+                        "classification": str(parsed.get("classification") or "BUSINESS_OPPORTUNITY"),
+                        "contactName": str(parsed.get("contactName") or sender.split("<")[0].strip() or phone),
+                        "goal": goal_hi,
+                    }
+        except Exception as err:
+            print(f"[CloudEmailTriage] Gemini triage notice: {err}")
+    clean_subj = subject.strip()[:120] or "आपके ईमेल"
+    return {
+        "classification": "BUSINESS_OPPORTUNITY",
+        "contactName": sender.split("<")[0].strip() or phone,
+        "goal": f"अमन टेक सॉल्यूशंस (anshuka.in) की ओर से '{clean_subj}' ईमेल के संदर्भ में विनम्रता से बात करें, मुख्य विवरण कन्फर्म करें और आगे का स्टेटस जानें।",
+    }
+
+
+async def run_cloud_autonomous_tick(trigger: str = "loop") -> Dict[str, Any]:
+    """24/7 PC-independent autonomous scheduler + Gmail business inquiry runner backed by Cloudflare D1."""
+    global _LAST_CLOUD_GMAIL_SCAN_TS
+    if _CLOUD_TICK_LOCK.locked():
+        return {"success": True, "skipped": "already_running", "trigger": trigger}
+    async with _CLOUD_TICK_LOCK:
+        summary: Dict[str, Any] = {
+            "success": True,
+            "trigger": trigger,
+            "dispatchedScheduledCalls": 0,
+            "emailsScanned": 0,
+            "emailsActioned": 0,
+        }
+        now_ms = int(time.time() * 1000)
+        slot = _ist_business_slot()
+        dev_id = bridge_manager.get_primary_device_id()
+        dev_state = bridge_manager.device_states.get(dev_id or "") or {}
+        phone_idle = bool(dev_id and str(dev_state.get("callState") or "IDLE").upper() == "IDLE")
+
+        # 1. Execute due scheduled calls from Cloudflare D1 (only when phone bridge online & idle)
+        if phone_idle:
+            claim_res = await asyncio.to_thread(
+                post_cloud_state,
+                "/scheduled-calls/claim",
+                {"workerId": "cloud_runner", "nowMs": now_ms, "limit": 2},
+                6.0,
+            )
+            claimed = (claim_res or {}).get("claimed") or []
+            for item in claimed:
+                p_num = str(item.get("phoneNumber") or "").strip()
+                p_10 = re.sub(r"\D", "", p_num)[-10:]
+                c_name = str(item.get("contactName") or p_num)
+                goal = str(item.get("goal") or "").strip()
+                subj = str(item.get("subject") or "Scheduled follow-up")
+                channel = str(item.get("channel") or "voice_call")
+                is_owner_target = p_10 in _OWNER_OWN_NUMBERS_10
+
+                if not p_num or p_10 == "7530955637":
+                    await asyncio.to_thread(
+                        post_cloud_state,
+                        "/scheduled-calls/complete",
+                        {"id": item["id"], "status": "ABANDONED_WRONG_NUMBER", "failureReason": "Skipped own signature/empty number"},
+                    )
+                    continue
+
+                if channel == "voice_call" and not is_owner_target and not slot["isBusinessHours"]:
+                    await asyncio.to_thread(
+                        post_cloud_state,
+                        "/scheduled-calls/complete",
+                        {
+                            "id": item["id"],
+                            "status": "SCHEDULED",
+                            "failureReason": "Deferred to 10:30 AM IST business hours",
+                            "nextScheduledForMs": slot["next1030Ms"],
+                        },
+                    )
+                    continue
+
+                try:
+                    bridge_manager.record_outbound_dial(
+                        phone_number=p_num,
+                        contact_name=c_name,
+                        goal=goal,
+                        purpose=subj,
+                        source="cloud_24x7_scheduler",
+                    )
+                    await bridge_manager.send_command(
+                        "DIAL_CALL",
+                        {
+                            "phoneNumber": p_num,
+                            "contactName": c_name,
+                            "goal": goal,
+                            "purpose": subj,
+                            "preferredNumber": "7048993866",
+                            "preferredCarrier": "jio",
+                        },
+                        dev_id,
+                    )
+                    await asyncio.to_thread(
+                        post_cloud_state,
+                        "/scheduled-calls/complete",
+                        {"id": item["id"], "status": "DISPATCHED"},
+                    )
+                    summary["dispatchedScheduledCalls"] += 1
+                    break  # One cellular call at a time
+                except Exception as dial_err:
+                    attempts = int(item.get("attempts") or 1)
+                    retry_status = "SCHEDULED" if attempts < 3 else "FAILED"
+                    await asyncio.to_thread(
+                        post_cloud_state,
+                        "/scheduled-calls/complete",
+                        {
+                            "id": item["id"],
+                            "status": retry_status,
+                            "failureReason": str(dial_err)[:200],
+                            **({"nextScheduledForMs": now_ms + 15 * 60 * 1000} if retry_status == "SCHEDULED" else {}),
+                        },
+                    )
+
+        # 2. 24/7 Gmail Business-Inquiry Scan (max once every 4 minutes; D1 deduplicated against PC)
+        now_sec = time.time()
+        if now_sec - _LAST_CLOUD_GMAIL_SCAN_TS >= 240:
+            _LAST_CLOUD_GMAIL_SCAN_TS = now_sec
+            gmail_res = await asyncio.to_thread(fetch_gmail_direct_messages, "in:inbox is:unread newer_than:2d", 6)
+            msgs = (gmail_res or {}).get("messages") or []
+            if isinstance(msgs, list):
+                summary["emailsScanned"] = len(msgs)
+                for m in msgs:
+                    mid = str(m.get("id") or "").strip()
+                    sender_raw = str(m.get("from") or "")
+                    sender_email_m = re.search(r"<([^>]+)>", sender_raw)
+                    sender_addr = (sender_email_m.group(1) if sender_email_m else sender_raw).strip().lower()
+                    if not mid or sender_addr in _OWNER_SELF_EMAILS:
+                        continue
+                    if m.get("hasUnsubscribe") or any(x in sender_addr for x in ("noreply", "no-reply", "donotreply", "mailer-daemon", "notifications@", "alerts@")):
+                        continue
+
+                    full_m = await asyncio.to_thread(read_gmail_direct_message, mid)
+                    if not isinstance(full_m, dict) or not full_m.get("success"):
+                        continue
+                    subj = str(full_m.get("subject") or m.get("subject") or "")
+                    body = str(full_m.get("body") or m.get("snippet") or "")
+                    phones = _extract_external_phones(f"{subj}\n{body}")
+                    if not phones:
+                        continue
+
+                    claim_email = await asyncio.to_thread(
+                        post_cloud_state,
+                        "/processed-emails",
+                        {
+                            "messageId": mid,
+                            "threadId": str(m.get("threadId") or ""),
+                            "sender": sender_addr,
+                            "subject": subj[:200],
+                            "phones": phones,
+                            "classification": "CANDIDATE_BUSINESS",
+                            "processedBy": "cloud_runner",
+                        },
+                        5.0,
+                    )
+                    if not (claim_email or {}).get("claimed"):
+                        continue
+
+                    triaged = await asyncio.to_thread(_triage_business_email_goal, sender_raw, subj, body, phones[0])
+                    if not triaged:
+                        continue
+
+                    target_phone = phones[0]
+                    if slot["isBusinessHours"] and phone_idle and summary["dispatchedScheduledCalls"] == 0:
+                        try:
+                            bridge_manager.record_outbound_dial(
+                                phone_number=target_phone,
+                                contact_name=triaged["contactName"],
+                                goal=triaged["goal"],
+                                purpose=f"Email follow-up: {subj[:120]}",
+                                source="cloud_24x7_gmail_triage",
+                            )
+                            await bridge_manager.send_command(
+                                "DIAL_CALL",
+                                {
+                                    "phoneNumber": target_phone,
+                                    "contactName": triaged["contactName"],
+                                    "goal": triaged["goal"],
+                                    "purpose": f"Email follow-up: {subj[:120]}",
+                                    "preferredNumber": "7048993866",
+                                    "preferredCarrier": "jio",
+                                },
+                                dev_id,
+                            )
+                            phone_idle = False
+                            summary["emailsActioned"] += 1
+                        except Exception as err:
+                            print(f"[CloudEmailTriage] Immediate dial fallback to schedule: {err}")
+                            await asyncio.to_thread(
+                                post_cloud_state,
+                                "/scheduled-calls",
+                                {
+                                    "phoneNumber": target_phone,
+                                    "contactName": triaged["contactName"],
+                                    "goal": triaged["goal"],
+                                    "subject": f"Auto-scheduled follow-up: {subj[:120]}",
+                                    "scheduledForMs": slot["next1030Ms"],
+                                    "sourceMessageId": mid,
+                                    "dedupeActive": True,
+                                },
+                            )
+                            summary["emailsActioned"] += 1
+                    else:
+                        await asyncio.to_thread(
+                            post_cloud_state,
+                            "/scheduled-calls",
+                            {
+                                "phoneNumber": target_phone,
+                                "contactName": triaged["contactName"],
+                                "goal": triaged["goal"],
+                                "subject": f"Auto-scheduled follow-up: {subj[:120]}",
+                                "scheduledForMs": slot["next1030Ms"],
+                                "sourceMessageId": mid,
+                                "dedupeActive": True,
+                            },
+                        )
+                        summary["emailsActioned"] += 1
+        return summary
+
+
+async def cloud_autonomous_loop():
+    await asyncio.sleep(10)
+    while True:
+        try:
+            await run_cloud_autonomous_tick(trigger="background_loop")
+        except Exception as err:
+            print(f"[CloudAutonomousLoop Notice]: {err}")
+        await asyncio.sleep(120)
+
+
+@app.post("/api/cloud-scheduler/tick", dependencies=[Depends(require_bridge_auth)])
+async def cloud_scheduler_tick(request: Request):
+    body = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
+    trig = str((body or {}).get("trigger") or "http_tick")
+    return await run_cloud_autonomous_tick(trigger=trig)
+
+
 @app.on_event("startup")
 async def startup_event():
+    asyncio.create_task(asyncio.to_thread(bridge_manager.hydrate_from_cloud_d1))
+    asyncio.create_task(asyncio.to_thread(_load_learned_memory))
     asyncio.create_task(autonomous_scheduler_loop())
     asyncio.create_task(scheduled_callbacks_loop())
+    asyncio.create_task(cloud_autonomous_loop())
 
 if __name__ == "__main__":
     import uvicorn

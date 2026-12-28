@@ -12,6 +12,7 @@ import json
 import math
 import os
 import secrets
+import threading
 import time
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional, Set
@@ -83,6 +84,56 @@ def _ist_time_str() -> str:
     return datetime.now(IST_TZ).strftime("%I:%M:%S %p")
 
 
+def cloud_state_base_url() -> str:
+    return (os.environ.get("CLOUD_STATE_BASE_URL") or "https://anshuka.in").strip().rstrip("/")
+
+
+def post_cloud_state(path: str, payload: Dict[str, Any], timeout_sec: float = 6.0) -> Optional[Dict[str, Any]]:
+    """Persists or queries state in Cloudflare D1 (/api/cloud-state/*) 24/7 without requiring PC."""
+    secret = get_device_bridge_secret()
+    if not secret:
+        return None
+    sub = path if path.startswith("/") else f"/{path}"
+    try:
+        res = requests.post(
+            f"{cloud_state_base_url()}/api/cloud-state{sub}",
+            headers={"Content-Type": "application/json", "x-device-bridge-secret": secret},
+            json=payload,
+            timeout=timeout_sec,
+        )
+        if res.ok:
+            data = res.json()
+            return data if isinstance(data, dict) else {"success": True, "data": data}
+    except Exception as err:
+        print(f"[CloudState D1] POST {sub} notice: {err}")
+    return None
+
+
+def get_cloud_state(path: str, params: Optional[Dict[str, Any]] = None, timeout_sec: float = 6.0) -> Optional[Dict[str, Any]]:
+    """Reads durable 24/7 state from Cloudflare D1 (/api/cloud-state/*)."""
+    secret = get_device_bridge_secret()
+    if not secret:
+        return None
+    sub = path if path.startswith("/") else f"/{path}"
+    try:
+        res = requests.get(
+            f"{cloud_state_base_url()}/api/cloud-state{sub}",
+            headers={"x-device-bridge-secret": secret},
+            params=params or {},
+            timeout=timeout_sec,
+        )
+        if res.ok:
+            data = res.json()
+            return data if isinstance(data, dict) else {"success": True, "data": data}
+    except Exception as err:
+        print(f"[CloudState D1] GET {sub} notice: {err}")
+    return None
+
+
+def fire_cloud_state_post(path: str, payload: Dict[str, Any]) -> None:
+    threading.Thread(target=post_cloud_state, args=(path, payload, 6.0), daemon=True).start()
+
+
 async def require_bridge_auth(request: Request) -> None:
     """Validates x-device-bridge-secret on HTTP telephony endpoints."""
     expected = get_device_bridge_secret()
@@ -122,6 +173,46 @@ class CloudDeviceBridgeManager:
         }
         self._state_file = "/tmp/rahu_cloud_bridge_state.json"
         self._load_persisted_state()
+        self._d1_hydrated = False
+
+    def hydrate_from_cloud_d1(self, force: bool = False) -> bool:
+        """Restores call ledger after Render container restarts from durable Cloudflare D1."""
+        if self._d1_hydrated and not force:
+            return True
+        res = get_cloud_state("/call-ledger", {"days": 7, "limit": 100}, timeout_sec=6.0)
+        if not res or not res.get("success"):
+            return False
+        cloud_calls = res.get("calls") or []
+        if not isinstance(cloud_calls, list):
+            return False
+        existing_ids = {str(x.get("id") or "") for x in self.outbound_call_ledger}
+        merged_ledger = list(self.outbound_call_ledger)
+        for c in cloud_calls:
+            cid = str(c.get("id") or "")
+            if not cid or cid in existing_ids:
+                continue
+            merged_ledger.append({
+                "id": cid,
+                "phoneNumber": c.get("phoneNumber") or "",
+                "phoneNormalized": c.get("phoneNormalized") or self._last10(c.get("phoneNumber") or ""),
+                "contactName": c.get("contactName") or c.get("phoneNumber") or "",
+                "goal": c.get("goal") or "",
+                "purpose": c.get("purpose") or c.get("goal") or "",
+                "direction": c.get("direction") or "outbound",
+                "source": c.get("source") or "cloudflare_d1",
+                "startedAtMs": int(c.get("startedAtMs") or 0),
+                "startedAtIso": c.get("startedAt") or "",
+                "connected": bool(c.get("connected")),
+                "durationSeconds": int(c.get("durationSeconds") or 0),
+                "outcome": c.get("outcome") or "unknown",
+                "recordingSessionId": c.get("recordingSessionId") or "",
+            })
+            existing_ids.add(cid)
+        merged_ledger.sort(key=lambda x: int(x.get("startedAtMs") or 0), reverse=True)
+        self.outbound_call_ledger = merged_ledger[:100]
+        self._d1_hydrated = True
+        self._save_persisted_state()
+        return True
 
     def _load_persisted_state(self) -> None:
         try:
@@ -787,6 +878,22 @@ class CloudDeviceBridgeManager:
             state["callState"] = "DIALING"
             caller_val = str(msg.get("caller") or "Unknown")
             goal_val = str(msg.get("goal") or "").strip()
+            last10_dial = self._last10(caller_val)
+            already_logged = bool(
+                last10_dial
+                and any(
+                    x.get("phoneNormalized") == last10_dial and abs(now_ms - int(x.get("startedAtMs") or 0)) <= 30_000
+                    for x in self.outbound_call_ledger[:10]
+                )
+            )
+            if not already_logged and caller_val.lower() not in ("", "unknown"):
+                self.record_outbound_dial(
+                    phone_number=caller_val,
+                    contact_name=str(msg.get("contactName") or "").strip(),
+                    goal=goal_val,
+                    purpose=str(msg.get("purpose") or goal_val).strip(),
+                    source="device_ws_outbound",
+                )
             state["activeCall"] = {
                 "channel": msg.get("channel") or "cellular",
                 "caller": caller_val,
@@ -1060,6 +1167,31 @@ class CloudDeviceBridgeManager:
                 )
             except Exception as err:
                 print(f"[CloudBridge] Transcript sync notice: {err}")
+            try:
+                caller_str = str(record.get("caller") or "Unknown").strip()
+                dur_val = int(record.get("durationSeconds") or 0)
+                conn_val = bool(record.get("connected")) or dur_val > 0 or bool(record.get("transcript"))
+                post_cloud_state("/call-ledger", {
+                    "call": {
+                        "id": record.get("id") or f"call_{int(time.time() * 1000)}",
+                        "recordingSessionId": record.get("recordingSessionId") or "",
+                        "phoneNumber": caller_str,
+                        "phoneNormalized": self._last10(caller_str),
+                        "contactName": record.get("contactName") or "",
+                        "direction": record.get("direction") or "inbound",
+                        "goal": record.get("goal") or "",
+                        "purpose": record.get("purpose") or record.get("goal") or "",
+                        "connected": conn_val,
+                        "durationSeconds": dur_val,
+                        "outcome": record.get("outcome") or ("completed" if conn_val else "unanswered"),
+                        "summary": record.get("summary") or "",
+                        "transcript": record.get("transcript") or [],
+                        "source": record.get("handledBy") or "cloud_runner",
+                        "startedAtIso": record.get("timestamp"),
+                    }
+                }, timeout_sec=6.0)
+            except Exception as d1_err:
+                print(f"[CloudBridge] D1 call-ledger sync notice: {d1_err}")
             pc_base = (os.environ.get("PC_BRIDGE_BASE_URL") or "https://api.anshuka.in").strip().rstrip("/")
             secret = get_device_bridge_secret()
             if pc_base and secret:
@@ -1132,6 +1264,7 @@ class CloudDeviceBridgeManager:
         self.outbound_call_ledger.insert(0, entry)
         del self.outbound_call_ledger[100:]
         self._save_persisted_state()
+        fire_cloud_state_post("/call-ledger", {"call": entry})
         return entry
 
     def update_outbound_outcome(
@@ -1163,6 +1296,16 @@ class CloudDeviceBridgeManager:
                 if recording_session_id:
                     item["recordingSessionId"] = str(recording_session_id)
                 self._save_persisted_state()
+                fire_cloud_state_post("/call-ledger", {
+                    "updateOutcomeForPhone": True,
+                    "phoneNumber": item.get("phoneNumber") or phone_number,
+                    "phoneNormalized": item.get("phoneNormalized") or target10,
+                    "connected": item.get("connected"),
+                    "durationSeconds": item.get("durationSeconds"),
+                    "outcome": item.get("outcome"),
+                    "recordingSessionId": item.get("recordingSessionId") or "",
+                    "startedAtMs": item.get("startedAtMs") or now_ms,
+                })
                 break
 
     async def query_device_call_log(self, limit: int = 30, target_device_id: Optional[str] = None) -> List[Dict[str, Any]]:
