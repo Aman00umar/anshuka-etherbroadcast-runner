@@ -48,8 +48,10 @@ from audio_effects import build_mastered_broadcast_audio
 from audio_recorder import CloudSessionAudioRecorder
 from delhi_transit_live import (
     enrich_transit_options_with_live_buses,
+    find_nearest_bus_stops,
     query_live_dtc_buses_for_route,
     query_nearby_live_buses_at_location,
+    verify_boarded_bus_number,
 )
 from device_bridge import (
     bridge_manager,
@@ -1997,6 +1999,162 @@ async def scheduled_callbacks_loop():
                 bridge_manager._save_persisted_state()
         except Exception as e:
             print(f"[ScheduledCallbacks Loop Notice]: {e}")
+
+_COMMUTE_OFFICE = {
+    "name": "HM Enterprises, E-Block DDA Market, Shop No. 36, Prashant Vihar",
+    "lat": 28.716967,
+    "lng": 77.1375726,
+}
+_COMMUTE_HOME = {
+    "name": "B Block 3/29, Home (Rohini / Shahbad Dairy / Shalimar Bagh)",
+    "lat": 28.7429,
+    "lng": 77.0944,
+}
+_COMMUTE_MONITOR_STATE: Dict[str, Any] = {
+    "last_stop_call_ts": 0.0,
+    "last_stop_id": "",
+    "last_arrival_key": "",
+    "was_away_from_office": False,
+    "was_away_from_home": False,
+}
+
+
+def _infer_commute_direction(now_ist: datetime) -> str:
+    """Returns 'to_office' in morning (07:30-10:30 IST) or 'to_home' in evening (18:30-23:15 IST)."""
+    mins = now_ist.hour * 60 + now_ist.minute
+    if 7 * 60 + 30 <= mins <= 10 * 60 + 30:
+        return "to_office"
+    if 18 * 60 + 30 <= mins <= 23 * 60 + 15:
+        return "to_home"
+    return ""
+
+
+async def commute_monitor_tick(now_ts: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    """Checks Aman's live phone GPS during morning/evening commute windows and triggers proactive in-app calls."""
+    ts = float(now_ts if now_ts is not None else time.time())
+    if not bridge_manager.location_history:
+        return None
+    latest = bridge_manager.location_history[-1]
+    lat = latest.get("latitude")
+    lng = latest.get("longitude")
+    if lat is None or lng is None:
+        return None
+    # Check freshness (must be within last 4 minutes)
+    loc_ts_ms = float(latest.get("timestamp") or 0.0)
+    if loc_ts_ms > 0 and (ts * 1000.0 - loc_ts_ms) > 240_000.0:
+        return None
+
+    lat_f, lng_f = float(lat), float(lng)
+    speed_mps = float(latest.get("speedMps") or 0.0)
+    now_ist = datetime.fromtimestamp(ts, tz=timezone.utc) + timedelta(hours=5, minutes=30)
+    direction = _infer_commute_direction(now_ist)
+    if not direction:
+        return None
+
+    dist_office = bridge_manager._haversine_meters(lat_f, lng_f, _COMMUTE_OFFICE["lat"], _COMMUTE_OFFICE["lng"])
+    dist_home = bridge_manager._haversine_meters(lat_f, lng_f, _COMMUTE_HOME["lat"], _COMMUTE_HOME["lng"])
+
+    if dist_office > 350.0:
+        _COMMUTE_MONITOR_STATE["was_away_from_office"] = True
+    if dist_home > 350.0:
+        _COMMUTE_MONITOR_STATE["was_away_from_home"] = True
+
+    date_key = f"{now_ist.strftime('%Y-%m-%d')}:{direction}"
+
+    # 1. Check safe arrival at destination
+    if direction == "to_office" and dist_office <= 220.0 and _COMMUTE_MONITOR_STATE.get("was_away_from_office"):
+        if _COMMUTE_MONITOR_STATE.get("last_arrival_key") != date_key:
+            _COMMUTE_MONITOR_STATE["last_arrival_key"] = date_key
+            reason = (
+                "अमन जी, आप प्रशांत विहार में अपने ऑफिस HM Enterprises सुरक्षित पहुँच गए हैं! "
+                "मीठा सा गुड मॉर्निंग बोलें और पूछें कि आज का सफर कैसा रहा।"
+            )
+            await bridge_manager.broadcast_mobile_event({
+                "type": "incoming_call",
+                "callerName": "Rahu Commute Assistant",
+                "reason": reason,
+                "urgent": False,
+            })
+            return {"event": "arrived_office", "distMeters": round(dist_office, 1)}
+        return None
+
+    if direction == "to_home" and dist_home <= 250.0 and _COMMUTE_MONITOR_STATE.get("was_away_from_home"):
+        if _COMMUTE_MONITOR_STATE.get("last_arrival_key") != date_key:
+            _COMMUTE_MONITOR_STATE["last_arrival_key"] = date_key
+            reason = (
+                "अमन जी, आप घर सुरक्षित पहुँच गए हैं! उन्हें आराम करने के लिए बोलें।"
+            )
+            await bridge_manager.broadcast_mobile_event({
+                "type": "incoming_call",
+                "callerName": "Rahu Commute Assistant",
+                "reason": reason,
+                "urgent": False,
+            })
+            return {"event": "arrived_home", "distMeters": round(dist_home, 1)}
+        return None
+
+    # 2. Check if Aman is at a bus stop during commute (outside origin & destination, moving slowly <= 3.8 m/s)
+    outside_origin = (dist_home > 260.0) if direction == "to_office" else (dist_office > 230.0)
+    outside_dest = (dist_office > 300.0) if direction == "to_office" else (dist_home > 300.0)
+    if not (outside_origin and outside_dest):
+        return None
+    if speed_mps > 3.8:
+        # Already moving fast (likely already inside a bus)
+        return None
+
+    stops = await asyncio.to_thread(find_nearest_bus_stops, lat_f, lng_f, 140.0, 1)
+    if not stops:
+        return None
+    stop = stops[0]
+    stop_id = str(stop.get("stopId") or "")
+    stop_name = str(stop.get("stopName") or "बस स्टॉप")
+
+    # Strict cooldown: 12 minutes between proactive bus-stand calls
+    last_ts = float(_COMMUTE_MONITOR_STATE.get("last_stop_call_ts") or 0.0)
+    if (ts - last_ts) < 720.0:
+        return None
+
+    target = _COMMUTE_OFFICE if direction == "to_office" else _COMMUTE_HOME
+    target_hi = "प्रशांत विहार ऑफिस (HM Enterprises)" if direction == "to_office" else "घर"
+    live_res = await asyncio.to_thread(
+        query_live_dtc_buses_for_route,
+        lat_f, lng_f, target["lat"], target["lng"], 1200
+    )
+    buses = live_res.get("approachingBuses") or []
+    if buses:
+        bus_lines = ", ".join(
+            f"बस {b['busNumber']} (~{b['etaMinutes']} मिनट में, अभी {b.get('currentStop') or 'रास्ते में'})"
+            for b in buses[:3]
+        )
+        bus_summary = f"लाइव DTC बसें: {bus_lines}।"
+    else:
+        bus_summary = "अभी नज़दीकी लाइव DTC बस का GPS सिग्नल दिख रहा नहीं है, फिर भी get_live_dtc_buses या get_directions से शेड्यूल चेक करें।"
+
+    _COMMUTE_MONITOR_STATE["last_stop_call_ts"] = ts
+    _COMMUTE_MONITOR_STATE["last_stop_id"] = stop_id
+
+    reason = (
+        f"कम्यूट अलर्ट: अमन जी अभी '{stop_name}' बस स्टॉप पर हैं ({target_hi} जाने के लिए)। "
+        f"{bus_summary} "
+        "तुरंत बताएं कि कौन-कौन सी बसें आ रही हैं, और पूछें: 'क्या आप किसी बस में बैठ गए हैं? अगर हाँ, तो बस नंबर बताइए ताकि मैं चेक कर सकूँ कि यह सही रूट पर जा रही है या नहीं।'"
+    )
+    await bridge_manager.broadcast_mobile_event({
+        "type": "incoming_call",
+        "callerName": "Rahu Commute Assistant",
+        "reason": reason,
+        "urgent": True,
+    })
+    return {"event": "bus_stop_alert", "stopName": stop_name, "direction": direction, "busesCount": len(buses)}
+
+
+async def commute_monitor_loop():
+    """Background loop polling Aman's commute status every 25 seconds."""
+    while True:
+        await asyncio.sleep(25)
+        try:
+            await commute_monitor_tick()
+        except Exception as e:
+            print(f"[CommuteMonitor Loop Notice]: {e}")
 
 ACTIVE_CALL_SCHEDULES = {}
 
@@ -3970,6 +4128,17 @@ def extract_structured_tool_payload(tool_name: str, payload: Dict[str, Any]) -> 
                     "badge": badge[:20],
                     "timestamp": "",
                 })
+    elif tool_name == "verify_boarded_bus":
+        is_ok = bool(payload.get("isCorrectBus"))
+        summary = payload.get("messageHi") or ("सही बस है" if is_ok else "गलत बस / दिशा चेक करें")
+        matched = payload.get("matchedRoute") or {}
+        if isinstance(matched, dict) and matched.get("routeShort"):
+            items.append({
+                "title": f"बस {matched.get('routeShort')} • {'सही रूट' if is_ok else 'चेक करें'}",
+                "subtitle": str(matched.get("routeDesc") or "")[:120],
+                "badge": "OK" if is_ok else "ALERT",
+                "timestamp": "",
+            })
     elif tool_name == "get_live_dtc_buses":
         buses = payload.get("approachingBuses") or []
         summary = f"लाइव {len(buses)} DTC बसें आ रही हैं" if buses else "अभी नज़दीकी स्टॉप पर लाइव अप्रोचिंग बस नहीं दिखी"
@@ -4724,6 +4893,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "    - NEW USERS — ONE STEP AT A TIME: Never dump everything at once. (1) Ask travel mode ('पैदल, बाइक/स्कूटी, या गाड़ी?') and if they have a smartphone ('क्या आपके पास अभी स्मार्टफोन है?'). If NO smartphone, do NOT mention links—guide purely verbally via 'get_directions'. (2) If YES smartphone, explain simply and ask channel: 'मैं आपको एक छोटा लाइव लोकेशन लिंक भेज सकता हूँ—उस पर टैप करके Location Allow कीजिएगा। बताइए, WhatsApp पर भेज दूँ या पहले SMS पर?' (3) Save their smartphone/channel/travel_mode preference via 'remember_caller_memory' so future calls remember it!\n"
                 "    - SMART EXPIRY & VERIFIED HOME PIN: In 'send_location_capture_link', set 'expires_in_minutes' intelligently: 15–30 min if nearby, 60–180 min if today, or 4320–5760 min (3–4 days, max 10080) if arriving in 3–4 days. Aman Ji's verified home/office (anshuka.in) is B-3/29, Gali No. 3, B-Block, Shahbad Dairy, Delhi 110042 (destination='28.7426852,77.0947874'). Never suggest Instagram for urgent call navigation.\n"
                 "    - EXPRESSIVE & CLEAR GUIDANCE: Confirm where they are standing right now, give crisp left/right/straight turns with real landmarks and meters/minutes from the tool output (never invent landmarks/parking, and never repeat sentences twice).\n"
+                "    - DAILY OFFICE/HOME COMMUTE & BUS VERIFICATION ('verify_boarded_bus', 'get_live_dtc_buses'): Aman Ji commutes daily to his office **HM Enterprises, E-Block, DDA Market, Shop No. 36, Prashant Vihar, Rohini** (target 9:30 AM) and returns home around **7:00 PM or later**. Whenever Aman is at a bus stop or on a bus, proactively tell him approaching live DTC buses, ask which bus number he boarded, and IMMEDIATELY call `verify_boarded_bus(bus_number=...)` to confirm if it goes to Prashant Vihar Office (morning) or Home (evening). If it is the wrong bus or wrong direction, warn him politely and tell him the next stop to get off + which live bus to board next!\n"
                 "    - PUBLIC TRANSPORT / DTC BUS & METRO NAVIGATION ('get_live_dtc_buses', 'get_directions' with travel_mode='TRANSIT'): Whenever Aman Ji or a caller asks for DTC bus, city bus, or metro from their live location (or a given stop/place) to a destination, call 'get_live_dtc_buses' (for live real-time Delhi GTFS-RT bus GPS locations, vehicle numbers, and ETAs!) AND/OR 'get_directions' with travel_mode='TRANSIT' and transit_mode='BUS' (for DTC/bus, which also includes live approaching DTC buses + multi-leg schedules) or 'SUBWAY' (for metro). Clearly speak: (1) nearest boarding stop & walk distance from where they stand, (2) live approaching DTC bus numbers, vehicle ID (e.g. EV/AC), which stop the bus is currently at, and live ETA in minutes (or scheduled departure times if no live bus is approaching right now), (3) any transfer stop, and (4) number of stops & exact alighting stop where they must get off!\n"
                 "  * MULTI-CHANNEL MESSAGING PERMISSION ON LIVE CALLS (WhatsApp / Facebook / Instagram / SMS): You have FULL permission during live calls to check and send messages on WhatsApp ('get_whatsapp_messages', 'send_whatsapp_reply'), Facebook ('get_facebook_updates', 'reply_facebook_comment', 'send_facebook_dm'), Instagram ('get_instagram_updates', 'reply_instagram_comment', 'send_instagram_dm'), and SMS ('send_sms', 'send_location_capture_link'). Always take a moment to think, wait for the tool execution result before confirming 'भेज दिया गया है', and if a Meta/WhatsApp 24-hour window error occurs, inform the caller honestly and offer SMS ('send_sms') immediately!\n"
                 "- SELF-DISCIPLINE, LOGIC, APPLICANT & CONTINUOUS SELF-LEARNING RULE (अनुशासन, तर्क व निरंतर आत्म-सुधार):\n"
@@ -5026,6 +5196,20 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                         "open_now": {"type": "BOOLEAN", "description": "Set true to filter only places currently open"}
                     },
                     "required": ["query"]
+                }
+            ),
+            types.FunctionDeclaration(
+                name="verify_boarded_bus",
+                description="Verifies whether the DTC/Cluster bus number Aman Ji just boarded goes toward his Prashant Vihar Office (HM Enterprises, morning) or Home (evening) or a specified destination. If wrong bus or wrong direction, returns the next stop to get off and live alternative buses.",
+                behavior="NON_BLOCKING",
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "bus_number": {"type": "STRING", "description": "Bus route number or vehicle plate Aman boarded (e.g., '879', '102A', '901', 'DL1PC1234')"},
+                        "direction": {"type": "STRING", "description": "'to_office' (Prashant Vihar HM Enterprises), 'to_home', or 'auto' (default, infers by IST time)"},
+                        "destination": {"type": "STRING", "description": "Optional custom destination if not going to office or home"}
+                    },
+                    "required": ["bus_number"]
                 }
             ),
             types.FunctionDeclaration(
@@ -6382,6 +6566,30 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                         near_res = await asyncio.to_thread(query_nearby_live_buses_at_location, o_lat, o_lng, rad_m)
                                                         near_res["origin"] = orig_pt.get("formattedAddress") or orig_pt.get("displayName")
                                                         tool_payload = near_res
+                                            elif c_name == "verify_boarded_bus":
+                                                b_num = str(c_args.get("bus_number") or "").strip()
+                                                dir_arg = str(c_args.get("direction") or "auto").strip().lower()
+                                                custom_dest = str(c_args.get("destination") or "").strip()
+                                                owner_gps = await _resolve_owner_gps_point()
+                                                if not owner_gps or owner_gps.get("latitude") is None or owner_gps.get("longitude") is None:
+                                                    o_lat, o_lng = _COMMUTE_HOME["lat"], _COMMUTE_HOME["lng"]
+                                                else:
+                                                    o_lat, o_lng = float(owner_gps["latitude"]), float(owner_gps["longitude"])
+                                                if custom_dest:
+                                                    d_pt = await asyncio.to_thread(_geocode_place_text, custom_dest, o_lat, o_lng)
+                                                    if d_pt and d_pt.get("latitude") is not None:
+                                                        d_lat, d_lng = float(d_pt["latitude"]), float(d_pt["longitude"])
+                                                        d_label = str(d_pt.get("displayName") or custom_dest)
+                                                    else:
+                                                        d_lat, d_lng, d_label = _COMMUTE_OFFICE["lat"], _COMMUTE_OFFICE["lng"], _COMMUTE_OFFICE["name"]
+                                                else:
+                                                    now_ist = datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
+                                                    resolved_dir = dir_arg if dir_arg in ("to_office", "to_home") else (_infer_commute_direction(now_ist) or "to_office")
+                                                    target = _COMMUTE_OFFICE if resolved_dir == "to_office" else _COMMUTE_HOME
+                                                    d_lat, d_lng, d_label = target["lat"], target["lng"], target["name"]
+                                                tool_payload = await asyncio.to_thread(
+                                                    verify_boarded_bus_number, b_num, o_lat, o_lng, d_lat, d_lng, d_label
+                                                )
                                             elif c_name in ("get_directions", "navigateGoogleMapsRoute", "getGoogleMapsDirections"):
                                                 dest_raw = str(c_args.get("destination") or "").strip()
                                                 orig_raw = str(c_args.get("origin") or "").strip()
@@ -7272,6 +7480,7 @@ async def startup_event():
     asyncio.create_task(asyncio.to_thread(_load_learned_memory))
     asyncio.create_task(autonomous_scheduler_loop())
     asyncio.create_task(scheduled_callbacks_loop())
+    asyncio.create_task(commute_monitor_loop())
     asyncio.create_task(cloud_autonomous_loop())
 
 if __name__ == "__main__":

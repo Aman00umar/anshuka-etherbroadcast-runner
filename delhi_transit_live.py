@@ -569,3 +569,193 @@ def enrich_transit_options_with_live_buses(transit_options: List[Dict[str, Any]]
                         best_live = cand
             if best_live is not None:
                 leg["liveNextBus"] = best_live
+
+
+def find_nearest_bus_stops(
+    lat: float,
+    lng: float,
+    radius_m: float = 150.0,
+    limit: int = 3,
+) -> List[Dict[str, Any]]:
+    """Returns GTFS bus stops within radius_m of (lat, lng), sorted closest-first."""
+    idx = _load_gtfs_index()
+    if not idx:
+        return []
+    stops = idx["stops"]
+    nearby = _nearest_stops(stops, float(lat), float(lng), float(radius_m))
+    items: List[Dict[str, Any]] = []
+    for sid, dist_m in sorted(nearby.items(), key=lambda x: x[1])[:max(1, int(limit))]:
+        st = stops.get(sid) or {}
+        items.append({
+            "stopId": sid,
+            "stopName": str(st.get("n") or sid),
+            "latitude": st.get("lat"),
+            "longitude": st.get("lon") if st.get("lon") is not None else st.get("lng"),
+            "distanceMeters": round(float(dist_m), 1),
+        })
+    return items
+
+
+def verify_boarded_bus_number(
+    bus_number: str,
+    origin_lat: float,
+    origin_lng: float,
+    dest_lat: float,
+    dest_lng: float,
+    dest_label: str = "",
+) -> Dict[str, Any]:
+    """Verifies if a boarded DTC/Cluster bus number goes toward (dest_lat, dest_lng).
+
+    Checks GTFS routes matching the spoken bus/route number (or vehicle plate in live GTFS-RT),
+    confirms whether the route passes near the destination AFTER the current location, and if
+    wrong-route or wrong-direction, returns the next stop to alight and live alternative buses.
+    """
+    idx = _load_gtfs_index()
+    if not idx:
+        return {"ok": False, "error": "GTFS static index unavailable."}
+
+    raw = str(bus_number or "").strip().upper()
+    cleaned = "".join(ch for ch in raw if ch.isalnum())
+    if not cleaned:
+        return {"ok": False, "error": "Bus number is required."}
+
+    routes = idx["routes"]
+    stops = idx["stops"]
+    route_stops = idx["route_stops"]
+    by_bus_num = idx["by_bus_num"]
+
+    candidate_rids: List[str] = []
+    # 1. Direct match in by_bus_num (e.g., "879", "102A", "901")
+    for suffix in ("", "UP", "DOWN"):
+        probe = cleaned[:-len(suffix)] if suffix and cleaned.endswith(suffix) else cleaned
+        if probe in by_bus_num:
+            for rid in by_bus_num[probe]:
+                if rid not in candidate_rids:
+                    candidate_rids.append(rid)
+
+    # 2. Match against route short/long name or live vehicle plate (e.g. DL1PC1234)
+    if not candidate_rids:
+        for k, rids in by_bus_num.items():
+            if cleaned in k or k in cleaned:
+                for rid in rids:
+                    if rid not in candidate_rids:
+                        candidate_rids.append(rid)
+
+    if not candidate_rids:
+        live = fetch_live_vehicle_positions(force_refresh=False)
+        for v in live.get("vehicles") or []:
+            vid = "".join(ch for ch in str(v.get("vehicleId") or "").upper() if ch.isalnum())
+            if vid and (cleaned in vid or vid.endswith(cleaned)):
+                rid = str(v.get("routeId") or "")
+                if rid and rid not in candidate_rids:
+                    candidate_rids.append(rid)
+
+    if not candidate_rids:
+        alts = query_live_dtc_buses_for_route(origin_lat, origin_lng, dest_lat, dest_lng, radius_m=1500)
+        return {
+            "ok": True,
+            "busNumber": raw,
+            "status": "UNKNOWN_ROUTE",
+            "isCorrectBus": False,
+            "destination": dest_label or "गंतव्य",
+            "messageHi": f"बस नंबर {raw} का रूट डेटाबेस में नहीं मिला। कृपया कंडक्टर या ड्राइवर से कन्फर्म करें कि यह {dest_label or 'सही दिशा'} जाएगी या नहीं।",
+            "recommendedLiveBuses": (alts.get("approachingBuses") or [])[:4],
+        }
+
+    correct_matches: List[Dict[str, Any]] = []
+    reverse_matches: List[Dict[str, Any]] = []
+    wrong_route_matches: List[Dict[str, Any]] = []
+
+    for rid in candidate_rids:
+        sids = route_stops.get(rid) or []
+        if not sids:
+            continue
+        rinfo = routes.get(rid) or {}
+        orig_idx, orig_dist = _locate_bus_on_route(stops, sids, origin_lat, origin_lng)
+        dest_idx, dest_dist = _locate_bus_on_route(stops, sids, dest_lat, dest_lng)
+        next_idx = min(orig_idx + 1, len(sids) - 1)
+        next_stop_name = str((stops.get(sids[next_idx]) or {}).get("n") or "")
+        alight_stop_name = str((stops.get(sids[dest_idx]) or {}).get("n") or "")
+        upcoming_names = [
+            str((stops.get(sids[i]) or {}).get("n") or "")
+            for i in range(orig_idx + 1, min(len(sids), orig_idx + 5))
+        ]
+        entry = {
+            "routeId": rid,
+            "routeShort": str(rinfo.get("s") or raw),
+            "routeDesc": str(rinfo.get("d") or ""),
+            "agency": str(rinfo.get("a") or "DTC"),
+            "origStopName": str((stops.get(sids[orig_idx]) or {}).get("n") or ""),
+            "origDistMeters": round(orig_dist, 1),
+            "destStopName": alight_stop_name,
+            "destDistMeters": round(dest_dist, 1),
+            "stopsRemaining": max(0, dest_idx - orig_idx),
+            "nextStopName": next_stop_name,
+            "upcomingStops": upcoming_names,
+        }
+        if dest_dist <= 1600.0 and orig_dist <= 2000.0:
+            if orig_idx < dest_idx:
+                correct_matches.append(entry)
+            else:
+                reverse_matches.append(entry)
+        else:
+            wrong_route_matches.append(entry)
+
+    dest_text = dest_label or "आपके गंतव्य"
+    if correct_matches:
+        correct_matches.sort(key=lambda x: (x["destDistMeters"], x["stopsRemaining"]))
+        best = correct_matches[0]
+        direction_warning = ""
+        if reverse_matches:
+            direction_warning = f" (ध्यान रहे: बस सही दिशा यानी '{best['routeDesc']}' वाली होनी चाहिए, उल्टी तरफ न जा रही हो।)"
+        return {
+            "ok": True,
+            "busNumber": raw,
+            "status": "CORRECT_BUS",
+            "isCorrectBus": True,
+            "destination": dest_text,
+            "matchedRoute": best,
+            "messageHi": (
+                f"बिल्कुल सही! बस {best['routeShort']} ({best['routeDesc']}) {dest_text} की तरफ ही जा रही है। "
+                f"आराम से बैठिए, अभी {best['stopsRemaining']} स्टॉप बाकी हैं और आपको '{best['destStopName']}' स्टॉप पर उतरना है।{direction_warning}"
+            ),
+        }
+
+    alts = query_live_dtc_buses_for_route(origin_lat, origin_lng, dest_lat, dest_lng, radius_m=1500)
+    alt_buses = (alts.get("approachingBuses") or [])[:4]
+    alt_text = ""
+    if alt_buses:
+        top_b = alt_buses[0]
+        alt_text = f" वहां से आप बस {top_b['busNumber']} (लगभग {top_b['etaMinutes']} मिनट में) पकड़ सकते हैं।"
+
+    if reverse_matches:
+        rev = reverse_matches[0]
+        return {
+            "ok": True,
+            "busNumber": raw,
+            "status": "WRONG_DIRECTION",
+            "isCorrectBus": False,
+            "destination": dest_text,
+            "matchedRoute": rev,
+            "recommendedLiveBuses": alt_buses,
+            "messageHi": (
+                f"अरे! बस {rev['routeShort']} ({rev['routeDesc']}) उल्टी दिशा में जा रही है! "
+                f"अगले स्टॉप '{rev['nextStopName']}' पर उतर जाइए और दूसरी तरफ का स्टॉप लीजिए।{alt_text}"
+            ),
+        }
+
+    wrong = wrong_route_matches[0] if wrong_route_matches else {}
+    next_stop = wrong.get("nextStopName") or "अगले स्टॉप"
+    return {
+        "ok": True,
+        "busNumber": raw,
+        "status": "WRONG_BUS",
+        "isCorrectBus": False,
+        "destination": dest_text,
+        "matchedRoute": wrong,
+        "recommendedLiveBuses": alt_buses,
+        "messageHi": (
+            f"यह बस {raw} ({wrong.get('routeDesc') or 'दूसरा रूट'}) {dest_text} के पास नहीं जाती है! "
+            f"कृपया '{next_stop}' पर उतर जाइए।{alt_text}"
+        ),
+    }

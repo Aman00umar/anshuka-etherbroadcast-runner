@@ -36,6 +36,17 @@ DEFAULT_HOME_ZONE: Dict[str, Any] = {
     "radiusMeters": 250,
 }
 
+DEFAULT_OFFICE_ZONE: Dict[str, Any] = {
+    "id": "aman_office",
+    "zone": "AT_WORK",
+    "labelHi": "अभी ऑफिस में हैं (HM Enterprises, E-Block DDA Market, Shop No. 36, प्रशांत विहार)",
+    "labelEn": "at work (HM Enterprises, E-Block, DDA Market, Shop No. 36, Prashant Vihar, Rohini, New Delhi 110085)",
+    "address": "HM Enterprises, Shop No. 36, E-Block DDA Market, Prashant Vihar, Sector 14, Rohini, New Delhi 110085",
+    "latitude": 28.716967,
+    "longitude": 77.1375726,
+    "radiusMeters": 220,
+}
+
 
 def get_device_bridge_secret() -> str:
     """Returns the configured device bridge secret from environment."""
@@ -162,7 +173,7 @@ class CloudDeviceBridgeManager:
         self.truth_events: List[Dict[str, Any]] = []
         self.scheduled_callbacks: List[Dict[str, Any]] = []
         self.synced_contacts: Dict[str, Dict[str, Any]] = {}
-        self.presence_zones: List[Dict[str, Any]] = [dict(DEFAULT_HOME_ZONE)]
+        self.presence_zones: List[Dict[str, Any]] = [dict(DEFAULT_HOME_ZONE), dict(DEFAULT_OFFICE_ZONE)]
         self.location_history: List[Dict[str, Any]] = []
         self.owner_presence: Dict[str, Any] = {
             "status": "UNKNOWN",
@@ -232,6 +243,8 @@ class CloudDeviceBridgeManager:
                     loaded_zones = list(data["presence_zones"])
                     if not any(isinstance(z, dict) and z.get("id") == "aman_home" for z in loaded_zones):
                         loaded_zones.insert(0, dict(DEFAULT_HOME_ZONE))
+                    if not any(isinstance(z, dict) and z.get("id") == "aman_office" for z in loaded_zones):
+                        loaded_zones.append(dict(DEFAULT_OFFICE_ZONE))
                     self.presence_zones = loaded_zones
                 if isinstance(data.get("location_history"), list):
                     self.location_history = list(data["location_history"])[-500:]
