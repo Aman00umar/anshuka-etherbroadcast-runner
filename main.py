@@ -3663,7 +3663,11 @@ def read_gmail_direct_message(message_id: str) -> Dict[str, Any]:
             "success": True,
             "source": "gmail_cloud_24x7",
             "id": md.get("id"),
+            "threadId": md.get("threadId", ""),
+            "labelIds": md.get("labelIds") or [],
+            "messageIdHeader": hdrs.get("message-id", ""),
             "from": hdrs.get("from", ""),
+            "to": hdrs.get("to", ""),
             "subject": hdrs.get("subject", ""),
             "date": hdrs.get("date", ""),
             "snippet": md.get("snippet", ""),
@@ -3673,7 +3677,53 @@ def read_gmail_direct_message(message_id: str) -> Dict[str, Any]:
         return {"success": False, "error": f"Gmail read error: {err}"}
 
 
-def send_gmail_direct_message(to: str, subject: str, body_text: str) -> Dict[str, Any]:
+def fetch_gmail_thread_state(thread_id: str) -> Dict[str, Any]:
+    """Fetches lightweight Gmail thread metadata to detect if last message is already outbound."""
+    token = get_gmail_access_token()
+    if not token or not thread_id:
+        return {"ok": False, "lastIsOutbound": False, "turns": [], "turnCount": 0}
+    try:
+        r = requests.get(
+            f"https://gmail.googleapis.com/gmail/v1/users/me/threads/{thread_id}",
+            params={
+                "format": "metadata",
+                "metadataHeaders": ["From", "Subject", "Message-ID"],
+            },
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=10,
+        )
+        if not r.ok:
+            return {"ok": False, "lastIsOutbound": False, "turns": [], "turnCount": 0}
+        msgs = (r.json() or {}).get("messages") or []
+        turns: List[str] = []
+        last_is_outbound = False
+        for idx, tm in enumerate(msgs):
+            t_labels = tm.get("labelIds") or []
+            t_hdrs = {
+                (h.get("name") or "").lower(): (h.get("value") or "")
+                for h in ((tm.get("payload") or {}).get("headers") or [])
+            }
+            t_from = t_hdrs.get("from", "")
+            fm = re.search(r"<([^>]+)>", t_from)
+            t_addr = (fm.group(1) if fm else t_from).strip().lower()
+            is_out = ("SENT" in t_labels) or (t_addr in _OWNER_SELF_EMAILS)
+            if idx == len(msgs) - 1:
+                last_is_outbound = is_out
+            if idx >= max(0, len(msgs) - 4):
+                snip = str(tm.get("snippet") or "")[:220]
+                turns.append(f"{'Aman/Rahu' if is_out else 'Sender'}: {snip}")
+        return {"ok": True, "lastIsOutbound": last_is_outbound, "turns": turns, "turnCount": len(msgs)}
+    except Exception as err:
+        return {"ok": False, "lastIsOutbound": False, "turns": [], "turnCount": 0, "error": str(err)}
+
+
+def send_gmail_direct_message(
+    to: str,
+    subject: str,
+    body_text: str,
+    thread_id: str = "",
+    in_reply_to: str = "",
+) -> Dict[str, Any]:
     token = get_gmail_access_token()
     if not token:
         pc_res = execute_pc_bridge_tool("sendGmailMessage", {"to": to, "subject": subject, "bodyText": body_text})
@@ -3683,17 +3733,23 @@ def send_gmail_direct_message(to: str, subject: str, body_text: str) -> Dict[str
         msg = EmailMessage()
         msg["To"] = to
         msg["Subject"] = subject
+        if in_reply_to:
+            msg["In-Reply-To"] = in_reply_to
+            msg["References"] = in_reply_to
         msg.set_content(body_text)
         raw_b64 = base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii").rstrip("=")
+        payload: Dict[str, Any] = {"raw": raw_b64}
+        if thread_id:
+            payload["threadId"] = thread_id
         r = requests.post(
             "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
-            json={"raw": raw_b64},
+            json=payload,
             headers={"Authorization": f"Bearer {token}"},
             timeout=10,
         )
         if r.ok:
             data = r.json()
-            return {"success": True, "source": "gmail_cloud_24x7", "id": data.get("id"), "to": to, "subject": subject}
+            return {"success": True, "source": "gmail_cloud_24x7", "id": data.get("id"), "threadId": data.get("threadId"), "to": to, "subject": subject}
         return {"success": False, "error": f"Gmail send HTTP {r.status_code}: {r.text[:200]}"}
     except Exception as err:
         return {"success": False, "error": f"Gmail send error: {err}"}
@@ -7252,8 +7308,74 @@ def _triage_business_email_goal(sender: str, subject: str, body: str, phone: str
     }
 
 
+_CLOUD_REPLIED_THREADS: Dict[str, float] = {}
+_CLOUD_THREAD_COOLDOWN_SEC = 6 * 3600
+
+
+def _draft_cloud_email_reply(
+    sender: str,
+    subject: str,
+    body: str,
+    thread_turns: List[str],
+) -> Optional[Dict[str, Any]]:
+    """Generates a clean, concise 24/7 email reply via Gemini without GPS/boilerplate stuffing."""
+    combined = f"{subject}\n{body}".lower()
+    # Hard skip automated/receipt/ticket-ack/OTP emails
+    auto_skip_phrases = (
+        "otp", "one time password", "verification code", "your query is being attended",
+        "unique reference number", "ticket number -", "within 1 working day",
+        "do not reply to this email", "please do not reply", "automatically generated",
+        "payment confirmation", "transaction alert", "order delivered", "out for delivery",
+        "unsubscribe", "security alert", "password reset", "out of office",
+    )
+    if any(p in combined for p in auto_skip_phrases):
+        return {"shouldReply": False, "replyBody": "", "reason": "Automated/acknowledgment/receipt email skipped"}
+
+    api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+    if not api_key:
+        return None
+    turns_txt = "\n".join(thread_turns[-4:]) if thread_turns else "No previous turns in thread."
+    prompt = (
+        "You are Rahu AI, the autonomous email assistant for Aman Kumar (Aman Tech Solutions / ANSHUKA, https://anshuka.in).\n"
+        "Decide whether this incoming email from a real human/business needs a reply right now, and if YES, write a concise, natural, polite reply.\n"
+        "STRICT RULES:\n"
+        "- Return shouldReply=false for automated notifications, newsletters, receipts, OTPs, security alerts, or bank ticket acknowledgments with no specific question/action.\n"
+        "- Do NOT repeat full company address blocks, phone lists, Udyam numbers, or websites if already present in the thread history.\n"
+        "- NEVER include raw GPS Latitude/Longitude coordinates or 'geo:' URIs unless the sender explicitly asked for GPS coordinates.\n"
+        "- Keep the reply short, direct, and tailored ONLY to what the sender just asked or requested.\n"
+        "- Match the sender's language (Hindi or English naturally).\n"
+        "- Sign as:\nBest regards,\nAman Kumar\nProprietor, Aman Tech Solutions\n"
+        f"\nThread History:\n{turns_txt}\n"
+        f"\nLatest Incoming Email:\nFrom: {sender}\nSubject: {subject}\nBody:\n{body[:2200]}\n\n"
+        'Respond STRICTLY in JSON: {"shouldReply": true|false, "replyBody": "...", "reason": "short reason"}'
+    )
+    try:
+        r = requests.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={api_key}",
+            json={
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
+            },
+            timeout=12,
+        )
+        if not r.ok:
+            return None
+        txt = ((((r.json().get("candidates") or [{}])[0].get("content") or {}).get("parts") or [{}])[0].get("text") or "").strip()
+        parsed = json.loads(txt)
+        should_reply = bool(parsed.get("shouldReply"))
+        reply_body = str(parsed.get("replyBody") or "").strip()
+        return {
+            "shouldReply": should_reply and bool(reply_body),
+            "replyBody": reply_body,
+            "reason": str(parsed.get("reason") or ""),
+        }
+    except Exception as err:
+        print(f"[CloudEmailAutoReply] Gemini error: {err}")
+        return None
+
+
 async def run_cloud_autonomous_tick(trigger: str = "loop") -> Dict[str, Any]:
-    """24/7 PC-independent autonomous scheduler + Gmail business inquiry runner backed by Cloudflare D1."""
+    """24/7 PC-independent autonomous scheduler + Gmail auto-reply + business inquiry runner backed by Cloudflare D1."""
     global _LAST_CLOUD_GMAIL_SCAN_TS
     if _CLOUD_TICK_LOCK.locked():
         return {"success": True, "skipped": "already_running", "trigger": trigger}
@@ -7264,6 +7386,7 @@ async def run_cloud_autonomous_tick(trigger: str = "loop") -> Dict[str, Any]:
             "dispatchedScheduledCalls": 0,
             "emailsScanned": 0,
             "emailsActioned": 0,
+            "emailsReplied": 0,
         }
         now_ms = int(time.time() * 1000)
         slot = _ist_business_slot()
@@ -7372,27 +7495,66 @@ async def run_cloud_autonomous_tick(trigger: str = "loop") -> Dict[str, Any]:
                     full_m = await asyncio.to_thread(read_gmail_direct_message, mid)
                     if not isinstance(full_m, dict) or not full_m.get("success"):
                         continue
+                    labels = full_m.get("labelIds") or []
+                    if "SENT" in labels or "DRAFT" in labels:
+                        continue
+                    thread_id = str(full_m.get("threadId") or m.get("threadId") or "").strip()
+                    msg_id_hdr = str(full_m.get("messageIdHeader") or "").strip()
                     subj = str(full_m.get("subject") or m.get("subject") or "")
                     body = str(full_m.get("body") or m.get("snippet") or "")
                     phones = _extract_external_phones(f"{subj}\n{body}")
-                    if not phones:
+
+                    # 2a. Check thread state before claiming/replying (never double-reply if we spoke last)
+                    thread_state = await asyncio.to_thread(fetch_gmail_thread_state, thread_id) if thread_id else {"lastIsOutbound": False, "turns": []}
+                    if thread_state.get("lastIsOutbound"):
                         continue
+                    last_thread_reply_ts = float(_CLOUD_REPLIED_THREADS.get(thread_id) or 0.0) if thread_id else 0.0
+                    in_thread_cooldown = bool(thread_id and last_thread_reply_ts > 0 and (now_sec - last_thread_reply_ts) < _CLOUD_THREAD_COOLDOWN_SEC)
 
                     claim_email = await asyncio.to_thread(
                         post_cloud_state,
                         "/processed-emails",
                         {
                             "messageId": mid,
-                            "threadId": str(m.get("threadId") or ""),
+                            "threadId": thread_id,
                             "sender": sender_addr,
                             "subject": subj[:200],
                             "phones": phones,
-                            "classification": "CANDIDATE_BUSINESS",
+                            "classification": "CANDIDATE_BUSINESS" if phones else "CANDIDATE_EMAIL_REPLY",
                             "processedBy": "cloud_runner",
                         },
                         5.0,
                     )
                     if not (claim_email or {}).get("claimed"):
+                        continue
+
+                    # 2b. 24/7 Autonomous Email Reply (works even when PC is completely OFF!)
+                    if not in_thread_cooldown:
+                        draft_res = await asyncio.to_thread(
+                            _draft_cloud_email_reply,
+                            sender_raw,
+                            subj,
+                            body,
+                            thread_state.get("turns") or [],
+                        )
+                        if draft_res and draft_res.get("shouldReply") and draft_res.get("replyBody"):
+                            re_subj = subj if subj.lower().startswith("re:") else f"Re: {subj}"
+                            send_res = await asyncio.to_thread(
+                                send_gmail_direct_message,
+                                sender_addr,
+                                re_subj,
+                                draft_res["replyBody"],
+                                thread_id,
+                                msg_id_hdr,
+                            )
+                            if isinstance(send_res, dict) and send_res.get("success"):
+                                if thread_id:
+                                    _CLOUD_REPLIED_THREADS[thread_id] = now_sec
+                                summary["emailsReplied"] += 1
+                                print(f"[CloudEmailAutoReply] Sent 24/7 reply to {sender_addr} (thread={thread_id}): {draft_res.get('reason')}")
+
+                    # 2c. Voice call follow-up triage (only if external phone number is present)
+                    if not phones:
                         continue
 
                     triaged = await asyncio.to_thread(_triage_business_email_goal, sender_raw, subj, body, phones[0])
