@@ -175,6 +175,9 @@ class CloudDeviceBridgeManager:
         self.synced_contacts: Dict[str, Dict[str, Any]] = {}
         self.presence_zones: List[Dict[str, Any]] = [dict(DEFAULT_HOME_ZONE), dict(DEFAULT_OFFICE_ZONE)]
         self.location_history: List[Dict[str, Any]] = []
+        self.appointments: List[Dict[str, Any]] = []
+        self.last_off_day_notified_date: str = ""
+        self._appointments_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cloud_appointments.json")
         self.owner_presence: Dict[str, Any] = {
             "status": "UNKNOWN",
             "labelHi": "राहु ऑनलाइन व सक्रिय हैं",
@@ -184,6 +187,7 @@ class CloudDeviceBridgeManager:
         }
         self._state_file = "/tmp/rahu_cloud_bridge_state.json"
         self._load_persisted_state()
+        self._load_appointments_file()
         self._d1_hydrated = False
 
     def hydrate_from_cloud_d1(self, force: bool = False) -> bool:
@@ -248,10 +252,46 @@ class CloudDeviceBridgeManager:
                     self.presence_zones = loaded_zones
                 if isinstance(data.get("location_history"), list):
                     self.location_history = list(data["location_history"])[-500:]
+                if isinstance(data.get("appointments"), list):
+                    self.appointments = list(data["appointments"])[:100]
+                if data.get("last_off_day_notified_date"):
+                    self.last_off_day_notified_date = str(data.get("last_off_day_notified_date") or "")
                 if isinstance(data.get("owner_presence"), dict):
                     self.owner_presence = data["owner_presence"]
         except Exception as err:
             print(f"[CloudBridge] State load notice: {err}")
+
+    def _load_appointments_file(self) -> None:
+        try:
+            if not os.path.exists(self._appointments_file):
+                return
+            with open(self._appointments_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                appts = data.get("appointments") or []
+                if isinstance(appts, list) and len(appts) >= len(self.appointments):
+                    self.appointments = list(appts)[:100]
+                if data.get("lastOffDayNotifiedDate"):
+                    self.last_off_day_notified_date = str(data["lastOffDayNotifiedDate"])
+            elif isinstance(data, list) and len(data) >= len(self.appointments):
+                self.appointments = list(data)[:100]
+        except Exception as err:
+            print(f"[CloudBridge] Appointments file load notice: {err}")
+
+    def _save_appointments_file(self) -> None:
+        try:
+            with open(self._appointments_file, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "lastOffDayNotifiedDate": self.last_off_day_notified_date,
+                        "appointments": self.appointments[:100],
+                    },
+                    f,
+                    ensure_ascii=False,
+                    indent=2,
+                )
+        except Exception as err:
+            print(f"[CloudBridge] Appointments save notice: {err}")
 
     def _save_persisted_state(self) -> None:
         try:
@@ -264,6 +304,8 @@ class CloudDeviceBridgeManager:
                 "synced_contacts": self.synced_contacts,
                 "presence_zones": self.presence_zones,
                 "location_history": self.location_history[-500:],
+                "appointments": self.appointments[:100],
+                "last_off_day_notified_date": self.last_off_day_notified_date,
                 "owner_presence": self.owner_presence,
             }
             with open(self._state_file, "w", encoding="utf-8") as f:
@@ -351,10 +393,14 @@ class CloudDeviceBridgeManager:
             "UNKNOWN": ("उपलब्ध व सक्रिय", "available"),
         }
         d_hi, d_en = defaults.get(resolved_status, defaults["UNKNOWN"])
+        prev_lat = self.owner_presence.get("latitude")
+        prev_lng = self.owner_presence.get("longitude")
         self.owner_presence = {
             "status": resolved_status if resolved_status in defaults else "UNKNOWN",
             "labelHi": hi or d_hi,
             "labelEn": en or d_en,
+            "latitude": float(latitude) if latitude is not None else prev_lat,
+            "longitude": float(longitude) if longitude is not None else prev_lng,
             "speedMps": speed_mps,
             "source": source,
             "updatedAt": int(time.time() * 1000),
@@ -636,6 +682,232 @@ class CloudDeviceBridgeManager:
             "spokenGuidance": f"Location sharing is OPEN for everyone. Current presence: {self.owner_presence.get('labelHi') or st}. Always call 'get_live_location' for full exact address, route, and 10-15 min movement trail.",
             "updatedAt": updated_at,
         }
+
+    def evaluate_daily_availability(self, now_ts: Optional[float] = None) -> Dict[str, Any]:
+        """Infers Aman's in-person appointment availability from live mobile GPS + IST 9:00/9:30 AM duty rule."""
+        ts = float(now_ts if now_ts is not None else time.time())
+        now_ist = datetime.fromtimestamp(ts, tz=IST_TZ)
+        today_str = now_ist.strftime("%Y-%m-%d")
+        mins = now_ist.hour * 60 + now_ist.minute
+
+        home_z = next((z for z in self.presence_zones if z.get("id") == "aman_home" or z.get("zone") == "AT_HOME"), DEFAULT_HOME_ZONE)
+        work_z = next((z for z in self.presence_zones if z.get("id") == "aman_office" or z.get("zone") == "AT_WORK"), DEFAULT_OFFICE_ZONE)
+        h_lat, h_lng = float(home_z.get("latitude") or DEFAULT_HOME_ZONE["latitude"]), float(home_z.get("longitude") or DEFAULT_HOME_ZONE["longitude"])
+        w_lat, w_lng = float(work_z.get("latitude") or DEFAULT_OFFICE_ZONE["latitude"]), float(work_z.get("longitude") or DEFAULT_OFFICE_ZONE["longitude"])
+        h_rad = max(250.0, float(home_z.get("radiusMeters") or 250))
+        w_rad = max(220.0, float(work_z.get("radiusMeters") or 220))
+
+        latest_pt = self.location_history[-1] if self.location_history else {}
+        cur_lat = latest_pt.get("latitude") if isinstance(latest_pt.get("latitude"), (int, float)) else self.owner_presence.get("latitude")
+        cur_lng = latest_pt.get("longitude") if isinstance(latest_pt.get("longitude"), (int, float)) else self.owner_presence.get("longitude")
+        loc_ts_ms = int(latest_pt.get("timestamp") or self.owner_presence.get("updatedAt") or 0)
+        stale_min = round(max(0.0, (ts * 1000.0 - loc_ts_ms) / 60000.0), 1) if loc_ts_ms > 0 else None
+
+        dist_home = round(self._haversine_meters(float(cur_lat), float(cur_lng), h_lat, h_lng), 1) if (cur_lat is not None and cur_lng is not None) else None
+        dist_work = round(self._haversine_meters(float(cur_lat), float(cur_lng), w_lat, w_lng), 1) if (cur_lat is not None and cur_lng is not None) else None
+
+        at_home_now = bool(dist_home is not None and dist_home <= h_rad) or str(self.owner_presence.get("status") or "").upper() == "AT_HOME"
+        at_work_now = bool(dist_work is not None and dist_work <= w_rad) or str(self.owner_presence.get("status") or "").upper() == "AT_WORK"
+
+        # Scan today's GPS history after 09:00 AM IST to see if Aman left home or arrived at Prashant Vihar
+        day_start_ist = now_ist.replace(hour=0, minute=0, second=0, microsecond=0)
+        day_start_ms = int(day_start_ist.timestamp() * 1000)
+        left_home_after_0900 = False
+        visited_office_today = False
+        today_samples_after_0900 = 0
+        for p in self.location_history:
+            p_ms = int(p.get("timestamp") or 0)
+            if p_ms < day_start_ms:
+                continue
+            p_dt = datetime.fromtimestamp(p_ms / 1000.0, tz=IST_TZ)
+            p_mins = p_dt.hour * 60 + p_dt.minute
+            if p_mins >= 9 * 60:
+                today_samples_after_0900 += 1
+            p_lat, p_lng = p.get("latitude"), p.get("longitude")
+            p_status = str(p.get("status") or "").upper()
+            if isinstance(p_lat, (int, float)) and isinstance(p_lng, (int, float)):
+                dh = self._haversine_meters(float(p_lat), float(p_lng), h_lat, h_lng)
+                dw = self._haversine_meters(float(p_lat), float(p_lng), w_lat, w_lng)
+                if dw <= w_rad or p_status == "AT_WORK":
+                    visited_office_today = True
+                if p_mins >= 9 * 60 and p_mins <= 19 * 60 and dh > max(350.0, h_rad + 100.0):
+                    left_home_after_0900 = True
+            elif p_mins >= 9 * 60 and p_mins <= 19 * 60 and p_status in ("AT_WORK", "TRAVELLING", "OUTSIDE_LOCAL"):
+                left_home_after_0900 = True
+                if p_status == "AT_WORK":
+                    visited_office_today = True
+
+        fresh_ok = stale_min is not None and stale_min <= 45.0
+        if not fresh_ok and cur_lat is None:
+            code = "LOCATION_UNAVAILABLE"
+            label_hi = "फ़ोन लोकेशन अभी उपलब्ध नहीं है — लाइव लोकेशन सिंक होने पर अपॉइंटमेंट स्टेटस अपडेट होगा"
+            label_en = "Phone GPS telemetry is currently unavailable — awaiting live sync before confirming off-day availability"
+            can_home_today = False
+            evening_ok = False
+        elif mins < 9 * 60 + 30 and at_home_now and not left_home_after_0900:
+            code = "BEFORE_0930_PENDING_CONFIRMATION"
+            label_hi = "सुबह 9:30 IST का चेक बाकी (सामान्यतः 9:00 AM पर प्रशांत विहार निकलते हैं; 9:30 के बाद भी घर पर रहे तो आज छुट्टी कन्फर्म होगी)"
+            label_en = "Pending 9:30 AM IST check (typically leaves ~9:00 AM for Prashant Vihar; if still at home past 9:30 AM IST, today is confirmed as an off-day)"
+            can_home_today = False
+            evening_ok = False
+        elif (9 * 60 + 30 <= mins < 20 * 60 + 30) and at_home_now and not visited_office_today and not left_home_after_0900:
+            code = "OFF_DAY_AT_HOME_CONFIRMED"
+            label_hi = "आज छुट्टी कन्फर्म (सुबह 9:30 के बाद भी घर पर हैं) — पूरे दिन घर पर प्री-अग्रीड बहाने के साथ अपॉइंटमेंट के लिए उपलब्ध"
+            label_en = "Off-Day Confirmed (at home past 9:30 AM IST) — available today at North West Delhi home for pre-coordinated appointments with agreed cover pretext"
+            can_home_today = True
+            evening_ok = True
+        elif at_work_now or ((9 * 60 <= mins < 19 * 60 + 30) and (visited_office_today or left_home_after_0900)):
+            code = "ON_DUTY_AT_WORK"
+            label_hi = "आज प्रशांत विहार जॉब पर ड्यूटी / व्यस्त हैं — दिन में घर पर उपलब्ध नहीं; केवल प्री-अग्रीड शाम विज़िट या काउंटर पर ₹2 फोटोस्टेट बहाने से संक्षिप्त मुलाकात संभव"
+            label_en = "On Duty at Prashant Vihar workplace — NOT available at home during the day; either wait for an off-day intimation OR coordinate a brief pre-agreed counter check / evening slot"
+            can_home_today = False
+            evening_ok = False
+        elif mins >= 19 * 60 + 30 and at_home_now:
+            code = "EVENING_HOME_RETURNED"
+            label_hi = "शाम/रात को जॉब से घर लौट आए हैं — केवल पहले से तय और प्रीटेक्स्ट-कन्फर्म मीटिंग संभव"
+            label_en = "Returned home for the evening — only brief pre-confirmed appointments with agreed cover pretext possible"
+            can_home_today = False
+            evening_ok = True
+        else:
+            code = "IN_TRANSIT_OR_OUTSIDE"
+            label_hi = "रास्ते में या बाहर कार्य में हैं — लोकेशन घर पर स्थिर होने पर ही अपॉइंटमेंट कन्फर्म होगा"
+            label_en = "Currently commuting or outside — home appointment confirmation waits until live location settles at home"
+            can_home_today = False
+            evening_ok = False
+
+        return {
+            "dateIst": today_str,
+            "timeIst": now_ist.strftime("%I:%M %p IST"),
+            "availabilityCode": code,
+            "labelHi": label_hi,
+            "labelEn": label_en,
+            "atHomeNow": at_home_now,
+            "atWorkNow": at_work_now,
+            "leftHomeAfter0900Today": left_home_after_0900,
+            "visitedOfficeToday": visited_office_today,
+            "todaySamplesAfter0900": today_samples_after_0900,
+            "canAcceptHomeVisitToday": can_home_today,
+            "canIntimateToday": can_home_today,
+            "eveningPreAgreedPossible": evening_ok,
+            "staleMinutes": stale_min,
+            "distanceHomeMeters": dist_home,
+            "distanceOfficeMeters": dist_work,
+            "recommendedLocationMode": "HOME_OFF_DAY" if can_home_today else ("WORK_COUNTER_QUICK" if code == "ON_DUTY_AT_WORK" else "HOME_EVENING_OR_OFF_DAY"),
+            "publicAreaHome": "Shahbad Dairy / Prahladpur, Rohini (North West Delhi - 110042)",
+            "publicAreaWork": "HM Enterprises, Shop No. 36, E-Block DDA Market, Prashant Vihar, Rohini (110085)",
+            "exactHomeAddress": str(home_z.get("address") or DEFAULT_HOME_ZONE["address"]),
+        }
+
+    def list_appointments(self, include_closed: bool = False) -> List[Dict[str, Any]]:
+        items = list(self.appointments)
+        if not include_closed:
+            items = [a for a in items if str(a.get("status") or "").upper() not in ("COMPLETED", "CANCELLED")]
+        items.sort(key=lambda a: int(a.get("updatedAt") or a.get("createdAt") or 0), reverse=True)
+        return items
+
+    def upsert_appointment(
+        self,
+        visitor_name: str = "",
+        organization: str = "",
+        phone: str = "",
+        email: str = "",
+        channel: str = "phone",
+        meeting_goal: str = "",
+        location_mode: str = "HOME_OFF_DAY",
+        notice_lead_minutes: int = 60,
+        preferred_window: str = "",
+        pretext_summary: str = "",
+        visitor_question: str = "",
+        owner_answer: str = "",
+        token_item: str = "",
+        agreed_by_visitor: bool = False,
+        agreed_by_owner: bool = False,
+        auto_intimate_on_off_day: bool = False,
+        status: Optional[str] = None,
+        appointment_id: str = "",
+    ) -> Dict[str, Any]:
+        now_ms = int(time.time() * 1000)
+        norm_phone = self._last10(phone)
+        clean_email = (email or "").strip().lower()
+        clean_name = (visitor_name or "").strip() or (organization or "").strip() or clean_email or phone or "Visitor"
+
+        existing: Optional[Dict[str, Any]] = None
+        for a in self.appointments:
+            if appointment_id and a.get("id") == appointment_id:
+                existing = a
+                break
+            if clean_email and str(a.get("email") or "").strip().lower() == clean_email and str(a.get("status") or "") not in ("COMPLETED", "CANCELLED"):
+                existing = a
+                break
+            if norm_phone and len(norm_phone) >= 7 and self._last10(str(a.get("phone") or "")) == norm_phone and str(a.get("status") or "") not in ("COMPLETED", "CANCELLED"):
+                existing = a
+                break
+
+        prev_cp = dict((existing or {}).get("coverPretext") or {})
+        new_cp = {
+            "pretextSummary": (pretext_summary or prev_cp.get("pretextSummary") or "").strip(),
+            "visitorQuestion": (visitor_question or prev_cp.get("visitorQuestion") or "").strip(),
+            "ownerAnswer": (owner_answer or prev_cp.get("ownerAnswer") or "").strip(),
+            "tokenItem": (token_item or prev_cp.get("tokenItem") or "").strip(),
+            "agreedByVisitor": bool(agreed_by_visitor or prev_cp.get("agreedByVisitor")),
+            "agreedByOwner": bool(agreed_by_owner or prev_cp.get("agreedByOwner")),
+        }
+        has_pretext = bool(new_cp["pretextSummary"] and new_cp["visitorQuestion"] and new_cp["ownerAnswer"])
+
+        resolved_status = (status or "").strip().upper()
+        if not resolved_status:
+            prev_status = str((existing or {}).get("status") or "").upper()
+            if prev_status in ("INTIMATED_TODAY", "CONFIRMED", "COMPLETED", "CANCELLED"):
+                resolved_status = prev_status
+            elif has_pretext and new_cp["agreedByVisitor"]:
+                resolved_status = "READY_FOR_OFF_DAY_INTIMATION"
+            else:
+                resolved_status = "INVITED_AWAITING_PRETEXT"
+
+        reveal_exact = bool(has_pretext and resolved_status in ("INTIMATED_TODAY", "CONFIRMED"))
+        record = {
+            "id": (existing or {}).get("id") or f"appt_{now_ms}_{secrets.token_hex(3)}",
+            "visitorName": clean_name,
+            "organization": (organization or (existing or {}).get("organization") or "").strip(),
+            "phone": (phone or (existing or {}).get("phone") or "").strip(),
+            "email": clean_email or str((existing or {}).get("email") or ""),
+            "channel": (channel or (existing or {}).get("channel") or "phone").strip().lower(),
+            "meetingGoal": (meeting_goal or (existing or {}).get("meetingGoal") or "").strip(),
+            "locationMode": (location_mode or (existing or {}).get("locationMode") or "HOME_OFF_DAY").strip().upper(),
+            "noticeLeadMinutes": max(15, int(notice_lead_minutes or (existing or {}).get("noticeLeadMinutes") or 60)),
+            "preferredWindow": (preferred_window or (existing or {}).get("preferredWindow") or "").strip(),
+            "coverPretext": new_cp,
+            "hasCoverPretext": has_pretext,
+            "autoIntimateOnOffDay": bool(auto_intimate_on_off_day or (existing or {}).get("autoIntimateOnOffDay")),
+            "addressDisclosure": "FULL_CONFIRMED" if reveal_exact else "AREA_ONLY",
+            "status": resolved_status,
+            "lastIntimatedDate": (existing or {}).get("lastIntimatedDate") or "",
+            "createdAt": (existing or {}).get("createdAt") or now_ms,
+            "updatedAt": now_ms,
+        }
+        self.appointments = [a for a in self.appointments if a.get("id") != record["id"]]
+        self.appointments.insert(0, record)
+        self.appointments = self.appointments[:100]
+        self._save_appointments_file()
+        self._save_persisted_state()
+        return record
+
+    def update_appointment_status(self, appointment_id: str, new_status: str, intimate_date: str = "") -> Optional[Dict[str, Any]]:
+        st = (new_status or "").strip().upper()
+        for idx, a in enumerate(self.appointments):
+            if a.get("id") == appointment_id:
+                updated = dict(a)
+                updated["status"] = st or updated.get("status", "INVITED_AWAITING_PRETEXT")
+                if intimate_date:
+                    updated["lastIntimatedDate"] = intimate_date
+                if updated.get("hasCoverPretext") and updated["status"] in ("INTIMATED_TODAY", "CONFIRMED"):
+                    updated["addressDisclosure"] = "FULL_CONFIRMED"
+                updated["updatedAt"] = int(time.time() * 1000)
+                self.appointments[idx] = updated
+                self._save_appointments_file()
+                self._save_persisted_state()
+                return updated
+        return None
 
     def add_scheduled_callback(
         self,

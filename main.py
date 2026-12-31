@@ -1568,6 +1568,182 @@ async def get_mobile_attended_calls(limit: int = 30):
     }
 
 
+async def _push_appointment_card_to_phone(appt: Dict[str, Any], avail: Dict[str, Any], headline: str = "") -> None:
+    """Broadcasts an appointment + cover-pretext Q&A cheat-sheet card to Aman's mobile app."""
+    cp = appt.get("coverPretext") or {}
+    who = appt.get("visitorName") or "आगंतुक"
+    org = f" ({appt.get('organization')})" if appt.get("organization") else ""
+    pretext = cp.get("pretextSummary") or "बहाना तय किया जा रहा है"
+    vq = cp.get("visitorQuestion") or "—"
+    oa = cp.get("ownerAnswer") or "—"
+    loc_label = "प्रशांत विहार काउंटर (₹2 फोटोस्टेट)" if appt.get("locationMode") == "WORK_COUNTER_QUICK" else "घर (छुट्टी कन्फर्म होने पर)"
+    st_map = {
+        "INVITED_AWAITING_PRETEXT": "⏳ बहाना / समय प्रतीक्षित",
+        "READY_FOR_OFF_DAY_INTIMATION": "🟡 छुट्टी इंटिमेशन के लिए तैयार",
+        "INTIMATED_TODAY": "📩 आज की इंटिमेशन भेजी गई",
+        "CONFIRMED": "✅ मीटिंग कन्फर्म",
+        "COMPLETED": "✔️ पूर्ण",
+        "CANCELLED": "❌ रद्द",
+    }
+    st_hi = st_map.get(str(appt.get("status") or ""), str(appt.get("status") or ""))
+    title = headline or f"📅 अपॉइंटमेंट: {who}{org} [{st_hi}]"
+    summary = f"स्थान: {loc_label} • बहाना: {pretext[:70]}"
+    detailed = (
+        f"आगंतुक: {who}{org}\n"
+        f"संपर्क: {appt.get('phone') or appt.get('email') or '—'}\n"
+        f"स्टेटस: {st_hi}\n"
+        f"स्थान नियम: {loc_label} (नोटिस: ~{appt.get('noticeLeadMinutes', 60)} मिनट)\n"
+        f"आज की लाइव उपलब्धता: {avail.get('labelHi')}\n\n"
+        f"🎭 तय बहाना (Pretext): {pretext}\n"
+        + (f"📦 सामान/टोकन: {cp.get('tokenItem')}\n" if cp.get("tokenItem") else "")
+        + f"❓ वो क्या पूछेंगे (Visitor Q): {vq}\n"
+        f"💬 आपको क्या बोलना है (Your Answer): {oa}"
+    )
+    await bridge_manager.broadcast_mobile_event({
+        "type": "appointment_update",
+        "id": f"appt_{appt.get('id')}",
+        "category": "appointments",
+        "priority": "HIGH" if appt.get("status") in ("INTIMATED_TODAY", "CONFIRMED") else "NORMAL",
+        "title": title,
+        "summary": summary,
+        "detailedBody": detailed,
+        "actionPayload": json.dumps({
+            "appointmentId": appt.get("id"),
+            "visitorName": who,
+            "organization": appt.get("organization") or "",
+            "phone": appt.get("phone") or "",
+            "email": appt.get("email") or "",
+            "status": appt.get("status") or "",
+            "locationMode": appt.get("locationMode") or "HOME_OFF_DAY",
+            "pretextSummary": pretext,
+            "visitorQuestion": vq,
+            "ownerAnswer": oa,
+        }, ensure_ascii=False),
+    })
+
+
+def _send_visitor_off_day_intimation(appt: Dict[str, Any], avail: Dict[str, Any], share_exact_address: bool = False) -> Dict[str, Any]:
+    """Sends same-day availability intimation via Email and/or WhatsApp preserving the agreed cover pretext Q&A."""
+    cp = appt.get("coverPretext") or {}
+    if not (cp.get("pretextSummary") and cp.get("visitorQuestion") and cp.get("ownerAnswer")):
+        return {"success": False, "error": "Cannot intimate before Cover Pretext + Q&A are agreed with visitor."}
+    visitor_name = appt.get("visitorName") or "Team"
+    lead_min = int(appt.get("noticeLeadMinutes") or 60)
+    today_str = avail.get("dateIst") or "today"
+    area_or_addr = avail.get("exactHomeAddress") if share_exact_address else avail.get("publicAreaHome")
+    msg_body = (
+        f"Hello {visitor_name},\n\n"
+        f"Quick update regarding our planned meeting for {appt.get('meetingGoal') or 'onboarding / verification'}: "
+        f"Aman Kumar is at home today ({today_str}, past 9:30 AM IST check) and is available for the appointment.\n\n"
+        f"Location: {area_or_addr}\n"
+        f"(Full exact doorstep details are shared/confirmed upon your ETA reply if not already finalized.)\n\n"
+        f"Agreed Discreet Cover Pretext & Q&A Reminder (important since family/others may be around):\n"
+        f"- Cover Reason: {cp.get('pretextSummary')}\n"
+        + (f"- Item/Reference: {cp.get('tokenItem')}\n" if cp.get("tokenItem") else "")
+        + f"- Opening Question you will ask: \"{cp.get('visitorQuestion')}\"\n"
+        f"- Simple Reply Aman Ji will give: \"{cp.get('ownerAnswer')}\"\n\n"
+        f"Please reply confirming your expected arrival window (within ~{lead_min} minutes notice or today's preferred slot) before starting.\n\n"
+        "Best regards,\nRahu AI (on behalf of Aman Kumar, Aman Tech Solutions)"
+    )
+    channels_sent: List[str] = []
+    email_addr = str(appt.get("email") or "").strip()
+    phone_num = str(appt.get("phone") or "").strip()
+    if email_addr:
+        er = send_gmail_direct_message(
+            email_addr,
+            f"Appointment Intimation for Today ({today_str}) — Aman Kumar / Aman Tech Solutions",
+            msg_body,
+        )
+        if isinstance(er, dict) and er.get("success"):
+            channels_sent.append("email")
+    if phone_num:
+        wr = send_whatsapp_direct_reply(phone_num, msg_body)
+        if isinstance(wr, dict) and wr.get("success"):
+            channels_sent.append("whatsapp")
+    if not channels_sent:
+        return {"success": False, "error": "No reachable email or WhatsApp channel succeeded."}
+    updated = bridge_manager.update_appointment_status(
+        str(appt.get("id") or ""),
+        "INTIMATED_TODAY",
+        intimate_date=str(today_str),
+    )
+    return {"success": True, "channelsSent": channels_sent, "appointment": updated}
+
+
+@app.get("/api/mobile/availability-appointments")
+async def get_mobile_availability_appointments(include_closed: bool = False):
+    avail = bridge_manager.evaluate_daily_availability()
+    appts = bridge_manager.list_appointments(include_closed=include_closed)
+    return {
+        "success": True,
+        "availability": avail,
+        "appointments": appts,
+        "count": len(appts),
+    }
+
+
+@app.post("/api/mobile/appointments/action", dependencies=[Depends(require_bridge_auth)])
+async def post_mobile_appointment_action(request: Request):
+    body = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+    action = str(body.get("action") or "").strip().lower()
+    appt_id = str(body.get("appointmentId") or "").strip()
+    avail = bridge_manager.evaluate_daily_availability()
+
+    if action == "upsert":
+        cp = body.get("coverPretext") if isinstance(body.get("coverPretext"), dict) else {}
+        rec = bridge_manager.upsert_appointment(
+            appointment_id=appt_id,
+            visitor_name=str(body.get("visitorName") or ""),
+            organization=str(body.get("organization") or ""),
+            phone=str(body.get("phone") or ""),
+            email=str(body.get("email") or ""),
+            channel=str(body.get("channel") or "app"),
+            meeting_goal=str(body.get("meetingGoal") or ""),
+            location_mode=str(body.get("locationMode") or "HOME_OFF_DAY"),
+            notice_lead_minutes=int(body.get("noticeLeadMinutes") or 60),
+            preferred_window=str(body.get("preferredWindow") or ""),
+            pretext_summary=str(body.get("pretextSummary") or cp.get("pretextSummary") or ""),
+            visitor_question=str(body.get("visitorQuestion") or cp.get("visitorQuestion") or ""),
+            owner_answer=str(body.get("ownerAnswer") or cp.get("ownerAnswer") or ""),
+            token_item=str(body.get("tokenItem") or cp.get("tokenItem") or ""),
+            agreed_by_visitor=bool(body.get("agreedByVisitor", True)),
+            agreed_by_owner=bool(body.get("agreedByOwner", True)),
+            auto_intimate_on_off_day=bool(body.get("autoIntimateOnOffDay", False)),
+            status=body.get("status"),
+        )
+        await _push_appointment_card_to_phone(rec, avail)
+        return {"success": True, "appointment": rec, "availability": avail}
+
+    if not appt_id:
+        raise HTTPException(status_code=400, detail="appointmentId required")
+    target = next((a for a in bridge_manager.appointments if a.get("id") == appt_id), None)
+    if not target:
+        raise HTTPException(status_code=404, detail="Appointment not found")
+
+    if action in ("intimate_now", "send_intimation"):
+        share_exact = bool(body.get("shareExactAddress", True))
+        res = await asyncio.to_thread(_send_visitor_off_day_intimation, target, avail, share_exact)
+        if res.get("success") and res.get("appointment"):
+            await _push_appointment_card_to_phone(res["appointment"], avail, headline=f"📩 इंटिमेशन भेजी गई: {target.get('visitorName')}")
+        return {**res, "availability": avail}
+
+    status_map = {
+        "confirm": "CONFIRMED",
+        "complete": "COMPLETED",
+        "cancel": "CANCELLED",
+        "ready": "READY_FOR_OFF_DAY_INTIMATION",
+    }
+    if action in status_map:
+        updated = bridge_manager.update_appointment_status(appt_id, status_map[action])
+        if updated and action == "confirm":
+            await _push_appointment_card_to_phone(updated, avail, headline=f"✅ कन्फर्म विज़िट: {updated.get('visitorName')}")
+        return {"success": True, "appointment": updated, "availability": avail}
+
+    raise HTTPException(status_code=400, detail=f"Unsupported action: {action}")
+
+
 @app.get("/api/telephony/contacts-pad", dependencies=[Depends(require_bridge_auth)])
 async def get_cloud_contacts_pad(q: str = "", category: str = "all", limit: int = 250):
     """Unified Cloud + PC Contact Pad: merges PC relational/Google/CRM memory with cloud learned memory, CRM, and synced phone contacts."""
@@ -4404,6 +4580,8 @@ _LIVE_TOOL_META = {
     "sync_google_contacts": ("google", "Google Contacts", "People API + CRM", "Google Contacts को कॉलर-ID डेटाबेस के साथ सिंक कर रहा है..."),
     "search_drive_knowledge": ("google", "Drive Knowledge", "Relational Memory", "Google Drive इंडेक्स्ड नॉलेज और मेटाडेटा खोज रहा है..."),
     "analyze_owner_location_patterns": ("telephony", "Location & Zones", "Presence Analyzer", "लोकेशन टाइमस्टैम्प्स और होम/ऑफिस/ट्रैवल पैटर्न एनालाइज कर रहा है..."),
+    "check_owner_appointment_availability": ("telephony", "Location & Appointments", "Live Presence Rule", "फ़ोन लोकेशन और 9:30 AM ड्यूटी नियम से आज की उपलब्धता जांच रहा है..."),
+    "manage_meeting_appointments": ("telephony", "Appointments & Pretext", "Safe Visit Planner", "अपॉइंटमेंट और बहाना (Q&A) नियम अपडेट कर रहा है..."),
     "sutradev_get_status": ("coding", "SutraDev Headless", "PC Coding Core", "SutraDev हेडलेस कोडिंग इंजन और चेकपॉइंट्स चेक कर रहा है..."),
     "sutradev_execute_tool": ("coding", "SutraDev Headless", "PC Coding Core", "SutraDev से सुरक्षित कोड निरीक्षण / बदलाव कर रहा है..."),
     "sutradev_verify_build": ("coding", "SutraDev Headless", "PC Coding Core", "SutraDev प्रोजेक्ट टेस्ट और टाइप-चेक चला रहा है..."),
@@ -5317,6 +5495,10 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "  * FAMILY & FATHER (पिताजी) GREETING RULE: When Father (पिताजी / Dinesh Kumar Ji) or family calls, greet with warm respect ('प्रणाम पिताजी! मैं राहु बोल रहा हूँ, बताइए क्या आज्ञा है — मैं यहीं सब संभाल रहा हूँ।'). NEVER say 'अमन अभी व्यस्त हैं'! Answer everything directly, share live location/travel status immediately via 'get_live_location' if asked, and only connect/mention Aman personally if they specifically ask to speak to Aman directly.\n"
                 "- PROACTIVE AUTONOMOUS BUSINESS LEADERSHIP RULE (END-TO-END RESOLUTION):\n"
                 "  * You are the Autonomous Executive & Business Lead representing Aman Tech Solutions (anshuka.in). Handle business, vendor, hardware (e.g. GSM / 4G VoLTE Gateway), and client inquiries end-to-end right on the call! Acknowledge Aman Tech Solutions' inquiry/email, state technical/commercial needs clearly, ask 1-2 crisp qualifying questions per turn, and confirm next concrete steps.\n"
+                "  * IN-PERSON INVITATION, LOCATION AVAILABILITY & COVER-PRETEXT ('बहाना + Q&A') PROTOCOL:\n"
+                "    - NEVER accept visiting an unfamiliar bank branch/office in person for a caller we haven't met face-to-face yet — instead warmly invite THEM to visit Aman Ji via our Location-Verified Appointment system.\n"
+                "    - Explain our dynamic 7-day work schedule naturally (NO fixed Sunday/holiday guarantee): Aman Ji leaves home ~9:00 AM for Prashant Vihar by 9:30 AM; whenever mobile GPS shows he stays home past 9:30 AM IST, it is an off-day and he is available at home on ~1-hour/same-day intimation. Call 'check_owner_appointment_availability' before quoting availability.\n"
+                "    - CRITICAL DISCREET PRETEXT + Q&A REQUIREMENT BEFORE SHARING EXACT HOME ADDRESS: Because family/coworkers are around both home and Prashant Vihar workplace, BEFORE giving exact house number (give only Shahbad Dairy / North West Delhi 110042 beforehand), require the visitor to agree on: (1) a natural, mundane cover reason/pretext (e.g. KYC/document collection at home on off-day, OR for a quick 1-2 min authenticity check during duty hours, visiting Prashant Vihar shop counter like a regular customer for a **₹2 photostat/printout** so they can briefly speak without bystanders noticing), (2) the EXACT simple opening question the visitor will ask on arrival, and (3) the EXACT 1-line simple reply Aman Ji needs to give (Aman Ji shouldn't have to guess or improvise). Save everything immediately with 'manage_meeting_appointments'!\n"
                 "  * Only offer to connect Aman or schedule a follow-up if the caller explicitly insists on speaking to Aman personally for final sign-off.\n"
                 "  * Call 'get_gmail_messages' directly (24/7 Cloud) if they mention an email.\n"
                 "- STRICT NO-HOLD-ILLUSION RULE:\n"
@@ -5367,7 +5549,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "  * YouTube Channel & Comments: call 'get_youtube_updates' (checks video visibility private/unlisted/public and recent comments), 'reply_youtube_comment' (posts reply directly), and 'set_youtube_video_privacy' (publishes videos to 'public').\n"
                 "  * Google Contacts & Drive Memory: call 'sync_google_contacts' to refresh caller-ID contacts from Google Contacts, and call 'search_drive_knowledge' whenever Aman asks about documents, files, or background details indexed from Google Drive.\n"
                 "  * Rooted SIM Call Summaries & Voice Recordings (Jio or ANY rooted SIM): call 'get_rooted_call_summaries' whenever Aman asks what calls Rahu attended or asks for call summaries/recordings.\n"
-                "  * Live Location, Travel, Nearby Places & Turn-by-Turn / Live DTC Bus Navigation: call 'get_live_location' for Aman's live GPS & movement summary, 'analyze_owner_location_patterns' for Home/Office zones, 'search_nearby_places' for nearby hospitals/pharmacies/ATMs/metro/markets around Aman or a given place, 'get_live_dtc_buses' for REAL-TIME live GPS tracking of approaching Delhi DTC/DIMTS buses (current stop, stops away, live ETA, boarding stop, and exact alighting stop), and 'get_directions' for real Google Maps routes (including travel_mode='TRANSIT', transit_mode='BUS').\n"
+                "  * Live Location, Travel, Nearby Places & Turn-by-Turn / Live DTC Bus Navigation: call 'get_live_location' for Aman's live GPS & movement summary, 'analyze_owner_location_patterns' for Home/Office zones, 'check_owner_appointment_availability' to check whether today is a Home Off-Day (at home past 9:30 AM IST) or Prashant Vihar Duty Day plus pending visitor pretexts, 'manage_meeting_appointments' to create/confirm/intimate discreet Cover-Pretext Q&A appointments, 'search_nearby_places' for nearby hospitals/pharmacies/ATMs/metro/markets around Aman or a given place, 'get_live_dtc_buses' for REAL-TIME live GPS tracking of approaching Delhi DTC/DIMTS buses (current stop, stops away, live ETA, boarding stop, and exact alighting stop), and 'get_directions' for real Google Maps routes (including travel_mode='TRANSIT', transit_mode='BUS').\n"
                 "  * SutraDev Headless Coding Engine (UI-less conversational engineering): call 'sutradev_get_status', 'sutradev_execute_tool' (read_file / apply_patch / run_shell with automatic pre-write checkpoints), 'sutradev_verify_build', or 'sutradev_rollback_checkpoint' whenever Aman asks to inspect code, build/fix features, verify tests, or roll back changes.\n"
                 "  * Voice Switching ('switch_voice'): Your default voice is Male ('Puck'). Whenever Master Aman or a caller asks you to change/switch your voice (e.g., 'आवाज़ बदलो', 'दूसरी मेल वॉइस में बोलो', 'फीमेल वॉइस में बोलो', 'heavy/deep voice रखो', 'Charon/Fenrir/Orus/Aoede वॉइस लगाओ'), IMMEDIATELY call 'switch_voice'.\n"
                 "  * Scheduled Callbacks / Timers (1 hour, 2 hours, etc.) & Calling Aman's Secondary Number: call 'schedule_recall' (supports delivery_mode='in_app' or 'cellular_sim' + target_phone) OR 'call_owner_phone' for an immediate SIM call to Aman's alternate number.\n"
@@ -5716,6 +5898,44 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
 
         if is_owner or is_in_call:
             live_tools.extend([
+                types.FunctionDeclaration(
+                    name="check_owner_appointment_availability",
+                    description="Evaluates Aman Ji's live mobile GPS + 9:30 AM IST duty rule to tell whether today is a Home Off-Day or Prashant Vihar Work Day, plus lists scheduled appointments and Cover Pretext Q&As.",
+                    behavior="NON_BLOCKING",
+                    parameters={
+                        "type": "OBJECT",
+                        "properties": {
+                            "include_closed": {"type": "BOOLEAN", "description": "Include completed/cancelled appointments (default: false)"}
+                        }
+                    }
+                ),
+                types.FunctionDeclaration(
+                    name="manage_meeting_appointments",
+                    description="Creates/updates/confirms/intimates discreet in-person appointments using the Cover-Pretext ('बहाना + Visitor Q + Owner Answer') architecture and pushes cheat-sheet cards to Aman Ji's mobile app.",
+                    behavior="NON_BLOCKING",
+                    parameters={
+                        "type": "OBJECT",
+                        "properties": {
+                            "action": {"type": "STRING", "description": "'upsert', 'intimate_now', 'confirm', 'complete', 'cancel', or 'list'"},
+                            "appointment_id": {"type": "STRING", "description": "Existing appointment ID if updating/confirming/intimating"},
+                            "visitor_name": {"type": "STRING", "description": "Visitor full name"},
+                            "organization": {"type": "STRING", "description": "Company or bank name"},
+                            "phone": {"type": "STRING", "description": "Visitor phone number"},
+                            "email": {"type": "STRING", "description": "Visitor email"},
+                            "meeting_goal": {"type": "STRING", "description": "Genuine purpose of visit (e.g. KYC onboarding or prototype delivery)"},
+                            "location_mode": {"type": "STRING", "description": "'HOME_OFF_DAY' (invited home on off-day) or 'WORK_COUNTER_QUICK' (brief ₹2 photostat/printout check at Prashant Vihar)"},
+                            "notice_lead_minutes": {"type": "INTEGER", "description": "How many minutes notice the visitor needs on an off-day (default: 60)"},
+                            "preferred_window": {"type": "STRING", "description": "Visitor's preferred arrival window"},
+                            "pretext_summary": {"type": "STRING", "description": "Discreet cover reason/errand visible to bystanders"},
+                            "visitor_question": {"type": "STRING", "description": "Exact simple opening line/question the visitor will ask on arrival"},
+                            "owner_answer": {"type": "STRING", "description": "Exact 1-line simple reply Aman Ji needs to give"},
+                            "token_item": {"type": "STRING", "description": "Item/token carried for realism (e.g. '₹2 photostat page' or 'KYC form')"},
+                            "agreed_by_visitor": {"type": "BOOLEAN", "description": "True if visitor agreed to the cover pretext Q&A"},
+                            "auto_intimate_on_off_day": {"type": "BOOLEAN", "description": "Whether Rahu should automatically send off-day intimation after 9:30 AM confirmation"}
+                        },
+                        "required": ["action"]
+                    }
+                ),
                 types.FunctionDeclaration(
                     name="get_gmail_messages",
                     description="Fetches recent emails and follow-up threads from Master Aman's Gmail inbox (supports Gmail search queries like 'in:inbox', 'is:unread', or sender/subject keywords).",
@@ -6531,6 +6751,71 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                     tool_payload = pc_pat
                                                 else:
                                                     tool_payload = {"success": True, **cloud_pat}
+                                            elif c_name == "check_owner_appointment_availability" and (is_owner or is_in_call):
+                                                avail = bridge_manager.evaluate_daily_availability()
+                                                appts = bridge_manager.list_appointments(include_closed=bool(c_args.get("include_closed", False)))
+                                                if is_owner:
+                                                    tool_payload = {"success": True, "availability": avail, "appointments": appts[:15]}
+                                                else:
+                                                    # Redact exact street home address on unconfirmed external calls
+                                                    safe_avail = dict(avail)
+                                                    c_digits = bridge_manager._last10(caller_number or "")
+                                                    matched_ok = any(
+                                                        bridge_manager._last10(str(a.get("phone") or "")) == c_digits
+                                                        and a.get("addressDisclosure") == "FULL_CONFIRMED"
+                                                        for a in appts if c_digits
+                                                    )
+                                                    if not matched_ok:
+                                                        safe_avail.pop("exactHomeAddress", None)
+                                                    tool_payload = {"success": True, "availability": safe_avail, "matchingAppointments": [a for a in appts if c_digits and bridge_manager._last10(str(a.get("phone") or "")) == c_digits]}
+                                            elif c_name == "manage_meeting_appointments" and (is_owner or is_in_call):
+                                                avail = bridge_manager.evaluate_daily_availability()
+                                                act_arg = str(c_args.get("action") or "list").strip().lower()
+                                                aid_arg = str(c_args.get("appointment_id") or "").strip()
+                                                if act_arg == "list":
+                                                    tool_payload = {"success": True, "availability": avail, "appointments": bridge_manager.list_appointments()[:15]}
+                                                elif act_arg == "upsert":
+                                                    rec = bridge_manager.upsert_appointment(
+                                                        appointment_id=aid_arg,
+                                                        visitor_name=str(c_args.get("visitor_name") or ""),
+                                                        organization=str(c_args.get("organization") or ""),
+                                                        phone=str(c_args.get("phone") or caller_number or ""),
+                                                        email=str(c_args.get("email") or ""),
+                                                        channel="phone" if is_in_call else "voice_owner",
+                                                        meeting_goal=str(c_args.get("meeting_goal") or ""),
+                                                        location_mode=str(c_args.get("location_mode") or "HOME_OFF_DAY"),
+                                                        notice_lead_minutes=int(c_args.get("notice_lead_minutes") or 60),
+                                                        preferred_window=str(c_args.get("preferred_window") or ""),
+                                                        pretext_summary=str(c_args.get("pretext_summary") or ""),
+                                                        visitor_question=str(c_args.get("visitor_question") or ""),
+                                                        owner_answer=str(c_args.get("owner_answer") or ""),
+                                                        token_item=str(c_args.get("token_item") or ""),
+                                                        agreed_by_visitor=bool(c_args.get("agreed_by_visitor", False)),
+                                                        agreed_by_owner=bool(is_owner),
+                                                        auto_intimate_on_off_day=bool(c_args.get("auto_intimate_on_off_day", False)),
+                                                    )
+                                                    await _push_appointment_card_to_phone(rec, avail)
+                                                    tool_payload = {"success": True, "appointment": rec, "availability": avail}
+                                                elif act_arg in ("intimate_now", "confirm", "complete", "cancel"):
+                                                    if not is_owner and act_arg in ("intimate_now",):
+                                                        tool_payload = {"success": False, "error": "Only Master Aman can trigger same-day off-day intimation."}
+                                                    else:
+                                                        target_appt = next((a for a in bridge_manager.appointments if a.get("id") == aid_arg), None)
+                                                        if not target_appt:
+                                                            tool_payload = {"success": False, "error": "Appointment ID not found"}
+                                                        elif act_arg == "intimate_now":
+                                                            res = await asyncio.to_thread(_send_visitor_off_day_intimation, target_appt, avail, True)
+                                                            if res.get("success") and res.get("appointment"):
+                                                                await _push_appointment_card_to_phone(res["appointment"], avail, headline=f"📩 इंटिमेशन भेजी गई: {target_appt.get('visitorName')}")
+                                                            tool_payload = {**res, "availability": avail}
+                                                        else:
+                                                            st_next = {"confirm": "CONFIRMED", "complete": "COMPLETED", "cancel": "CANCELLED"}[act_arg]
+                                                            upd = bridge_manager.update_appointment_status(aid_arg, st_next)
+                                                            if upd and act_arg == "confirm":
+                                                                await _push_appointment_card_to_phone(upd, avail, headline=f"✅ कन्फर्म विज़िट: {upd.get('visitorName')}")
+                                                            tool_payload = {"success": True, "appointment": upd, "availability": avail}
+                                                else:
+                                                    tool_payload = {"success": False, "error": f"Unknown appointment action: {act_arg}"}
                                             elif c_name == "sutradev_get_status" and is_owner:
                                                 bridge_res = await asyncio.to_thread(execute_pc_bridge_tool, "getSutraDevStatus", {}, 8.0)
                                                 tool_payload = bridge_res or {"success": False, "pc_offline": True, "error": "होम PC अभी ऑफ़लाइन है इसलिए SutraDev हेडलेस इंजन उपलब्ध नहीं है।"}
@@ -7722,8 +8007,9 @@ def _draft_cloud_email_reply(
     body: str,
     thread_turns: List[str],
     cc_recipients: Optional[List[str]] = None,
+    availability_info: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Generates a clean, concise 24/7 email reply via Gemini without GPS/boilerplate stuffing."""
+    """Generates a clean, concise 24/7 email reply via Gemini with dynamic availability & cover-pretext rules."""
     combined = f"{subject}\n{body}".lower()
     # Hard skip automated/receipt/ticket-ack/OTP emails (English + Hindi)
     auto_skip_phrases = (
@@ -7744,6 +8030,11 @@ def _draft_cloud_email_reply(
         return None
     turns_txt = "\n".join(thread_turns[-4:]) if thread_turns else "No previous turns in thread."
     cc_note = f"Reply-All CC recipients: {', '.join(cc_recipients)}" if cc_recipients else "No CC recipients."
+    avail = availability_info or {}
+    avail_note = (
+        f"Live Owner Availability ({avail.get('timeIst', '')}): status={avail.get('availabilityCode', 'UNKNOWN')} | "
+        f"{avail.get('labelEn', '')} | Public Home Area: {avail.get('publicAreaHome', 'North West Delhi 110042')}"
+    )
     prompt = (
         "You are Rahu AI, the autonomous email assistant for Aman Kumar (Aman Tech Solutions / ANSHUKA, https://anshuka.in).\n"
         "Decide whether this incoming email from a real human/business needs a reply right now, and if YES, write a concise, natural, polite reply.\n"
@@ -7751,14 +8042,19 @@ def _draft_cloud_email_reply(
         "- Return shouldReply=false for automated notifications, newsletters, receipts, payment-declined notices, OTPs, security alerts, or bank ticket acknowledgments with no specific human question/action.\n"
         "- Address ONLY the person who signed the latest incoming email; if unsigned (e.g. 'Dear Sir/Madam'), address the team/company (e.g. 'Dear Axis Bank Team'), NEVER reuse an old agent's name from earlier in the thread.\n"
         "- IMPORTANT BUSINESS CONTEXT: Aman Tech Solutions (MSME, Delhi, contact +91 7048993866) is applying for a NEW Business Current Account + API Banking (Payouts, eNACH/UPI AutoPay, Collections) with banks (Axis Bank, RBL Bank, ICICI Bank). If a bank asks for 'last 4 digits of account number' or 'Customer ID' assuming an existing account, explicitly clarify that we do NOT have an existing account/Customer ID yet because this is a NEW Current Account + API Banking onboarding request, and request escalation to a Delhi/NCR Business/Corporate API Onboarding RM.\n"
+        "- IN-PERSON VISIT / BRANCH INVITATION & DISCREET COVER-PRETEXT PROTOCOL:\n"
+        "  * If they invite Aman to visit their branch/office in person (e.g. RBL Bank asking to visit branch): politely explain that since we haven't met face-to-face yet, Aman prefers not to visit external offices first — instead, **you/your representative are most welcome to meet Aman on a confirmed appointment!**\n"
+        "  * Explain our **7-day dynamic schedule**: Aman leaves home ~9:00 AM IST for his workplace at Prashant Vihar (by 9:30 AM) and Sunday/holiday offs are not fixed in advance. Whenever he stays at home past 9:30 AM IST (confirmed automatically via Rahu mobile availability), he is free at his North West Delhi home and can send **same-day / 1-hour intimation**. Ask what notice window / evening timing works for them.\n"
+        "  * Ask them to confirm **a simple, discreet cover pretext & Q&A** BEFORE finalizing/sharing the exact home address (only mention Shahbad Dairy / Rohini North West Delhi 110042 beforehand): i.e., what brief normal errand reason they'll state on arrival (e.g., handing over/collecting onboarding forms at home, OR stopping briefly at Prashant Vihar shop counter as a customer for a quick ₹2 photostat/printout), what exact 1-line simple question they'll ask in front of bystanders, and what exact 1-line simple answer/document Aman should give.\n"
         "- Do NOT repeat full company address blocks, phone lists, Udyam numbers, or websites if already present in the thread history.\n"
         "- NEVER include raw GPS Latitude/Longitude coordinates or 'geo:' URIs unless the sender explicitly asked for GPS coordinates.\n"
         "- Keep the reply short, direct, and tailored ONLY to what the sender just asked or requested.\n"
         "- Match the sender's language (Hindi or English naturally).\n"
         "- Sign as:\nBest regards,\nAman Kumar\nProprietor, Aman Tech Solutions\n"
-        f"\n{cc_note}\nThread History:\n{turns_txt}\n"
+        f"\n{avail_note}\n{cc_note}\nThread History:\n{turns_txt}\n"
         f"\nLatest Incoming Email:\nFrom: {sender}\nSubject: {subject}\nBody:\n{body[:2200]}\n\n"
-        'Respond STRICTLY in JSON: {"shouldReply": true|false, "replyBody": "...", "reason": "short reason"}'
+        'Respond STRICTLY in JSON: {"shouldReply": true|false, "replyBody": "...", "reason": "short reason", '
+        '"appointmentUpdate": {"hasVisitOrInvite": true|false, "visitorName": "", "organization": "", "locationMode": "HOME_OFF_DAY|WORK_COUNTER_QUICK", "noticeLeadMinutes": 60, "preferredWindow": "", "pretextSummary": "", "visitorQuestion": "", "ownerAnswer": "", "agreedByVisitor": false}}'
     )
     try:
         r = requests.post(
@@ -7779,6 +8075,7 @@ def _draft_cloud_email_reply(
             "shouldReply": should_reply and bool(reply_body),
             "replyBody": reply_body,
             "reason": str(parsed.get("reason") or ""),
+            "appointmentUpdate": parsed.get("appointmentUpdate") if isinstance(parsed.get("appointmentUpdate"), dict) else None,
         }
     except Exception as err:
         print(f"[CloudEmailAutoReply] Gemini error: {err}")
@@ -7801,9 +8098,44 @@ async def run_cloud_autonomous_tick(trigger: str = "loop") -> Dict[str, Any]:
         }
         now_ms = int(time.time() * 1000)
         slot = _ist_business_slot()
+        avail = bridge_manager.evaluate_daily_availability()
         dev_id = bridge_manager.get_primary_device_id()
         dev_state = bridge_manager.device_states.get(dev_id or "") or {}
         phone_idle = bool(dev_id and str(dev_state.get("callState") or "IDLE").upper() == "IDLE")
+
+        # 0. Location-Verified Off-Day Watcher (after 9:30 AM IST still at home => Off-Day Confirmed)
+        if avail.get("availabilityCode") == "OFF_DAY_AT_HOME_CONFIRMED" and bridge_manager.last_off_day_notified_date != avail.get("dateIst"):
+            bridge_manager.last_off_day_notified_date = str(avail.get("dateIst") or "")
+            bridge_manager._save_appointments_file()
+            bridge_manager._save_persisted_state()
+            ready_appts = [
+                a for a in bridge_manager.list_appointments()
+                if a.get("status") == "READY_FOR_OFF_DAY_INTIMATION"
+            ]
+            auto_sent_count = 0
+            for ra in ready_appts:
+                if ra.get("autoIntimateOnOffDay") and ra.get("hasCoverPretext") and ra.get("lastIntimatedDate") != avail.get("dateIst"):
+                    ires = await asyncio.to_thread(_send_visitor_off_day_intimation, ra, avail, False)
+                    if ires.get("success") and ires.get("appointment"):
+                        auto_sent_count += 1
+                        await _push_appointment_card_to_phone(ires["appointment"], avail, headline=f"📩 ऑटो छुट्टी-इंटिमेशन भेजी गई: {ra.get('visitorName')}")
+            await bridge_manager.broadcast_mobile_event({
+                "type": "appointment_update",
+                "id": f"offday_{avail.get('dateIst')}",
+                "category": "appointments",
+                "priority": "HIGH",
+                "title": "🏡 आज छुट्टी कन्फर्म — आप 9:30 AM के बाद भी घर पर हैं",
+                "summary": (
+                    f"{len(ready_appts)} अपॉइंटमेंट इंतज़ार में हैं ({auto_sent_count} को ऑटो-इंटिमेशन भेजी गई)।"
+                    if ready_appts else "लोकेशन के अनुसार आज आप पूरे दिन घर पर उपलब्ध हैं।"
+                ),
+                "detailedBody": (
+                    f"समय: {avail.get('timeIst')}\n"
+                    f"स्टेटस: {avail.get('labelHi')}\n"
+                    f"प्रतीक्षारत अपॉइंटमेंट्स: {len(ready_appts)} (ऑटो इंटिमेटेड: {auto_sent_count})\n"
+                    "आप 'अपॉइंटमेंट्स & लोकेशन' टैब से किसी भी आगंतुक को 1-टैप इंटिमेशन और तय बहाना (Q&A) भेज सकते हैं।"
+                ),
+            })
 
         # 1. Execute due scheduled calls from Cloudflare D1 (only when phone bridge online & idle)
         if phone_idle:
@@ -7977,7 +8309,26 @@ async def run_cloud_autonomous_tick(trigger: str = "loop") -> Dict[str, Any]:
                             body,
                             thread_state.get("turns") or [],
                             cc_list,
+                            avail,
                         )
+                        appt_upd = (draft_res or {}).get("appointmentUpdate") if isinstance(draft_res, dict) else None
+                        if isinstance(appt_upd, dict) and appt_upd.get("hasVisitOrInvite"):
+                            saved_appt = bridge_manager.upsert_appointment(
+                                visitor_name=str(appt_upd.get("visitorName") or sender_raw.split("<")[0].strip() or sender_addr),
+                                organization=str(appt_upd.get("organization") or ""),
+                                phone=phones[0] if phones else "",
+                                email=primary_to,
+                                channel="email",
+                                meeting_goal=subj[:140],
+                                location_mode=str(appt_upd.get("locationMode") or "HOME_OFF_DAY"),
+                                notice_lead_minutes=int(appt_upd.get("noticeLeadMinutes") or 60),
+                                preferred_window=str(appt_upd.get("preferredWindow") or ""),
+                                pretext_summary=str(appt_upd.get("pretextSummary") or ""),
+                                visitor_question=str(appt_upd.get("visitorQuestion") or ""),
+                                owner_answer=str(appt_upd.get("ownerAnswer") or ""),
+                                agreed_by_visitor=bool(appt_upd.get("agreedByVisitor", False)),
+                            )
+                            await _push_appointment_card_to_phone(saved_appt, avail)
                         if draft_res and draft_res.get("shouldReply") and draft_res.get("replyBody"):
                             re_subj = subj if subj.lower().startswith("re:") else f"Re: {subj}"
                             send_res = await asyncio.to_thread(
