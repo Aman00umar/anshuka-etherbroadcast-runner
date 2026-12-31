@@ -3947,6 +3947,8 @@ def fetch_gmail_direct_messages(query: str = "in:inbox", max_results: int = 8) -
                     ("metadataHeaders", "Subject"),
                     ("metadataHeaders", "Date"),
                     ("metadataHeaders", "List-Unsubscribe"),
+                    ("metadataHeaders", "Auto-Submitted"),
+                    ("metadataHeaders", "Precedence"),
                 ],
                 headers=headers,
                 timeout=8,
@@ -3958,6 +3960,8 @@ def fetch_gmail_direct_messages(query: str = "in:inbox", max_results: int = 8) -
                 (h.get("name") or "").lower(): (h.get("value") or "")
                 for h in ((md.get("payload") or {}).get("headers") or [])
             }
+            auto_sub = hdrs.get("auto-submitted", "").strip().lower()
+            prec = hdrs.get("precedence", "").strip().lower()
             messages.append({
                 "id": mid,
                 "threadId": md.get("threadId"),
@@ -3966,6 +3970,7 @@ def fetch_gmail_direct_messages(query: str = "in:inbox", max_results: int = 8) -
                 "date": hdrs.get("date", ""),
                 "snippet": md.get("snippet", ""),
                 "hasUnsubscribe": bool(hdrs.get("list-unsubscribe")),
+                "isAutoSubmitted": bool(auto_sub and auto_sub != "no") or prec in ("bulk", "list", "junk"),
             })
         return {
             "success": True,
@@ -4005,6 +4010,10 @@ def read_gmail_direct_message(message_id: str) -> Dict[str, Any]:
             "messageIdHeader": hdrs.get("message-id", ""),
             "from": hdrs.get("from", ""),
             "to": hdrs.get("to", ""),
+            "cc": hdrs.get("cc", ""),
+            "replyTo": hdrs.get("reply-to", ""),
+            "autoSubmitted": hdrs.get("auto-submitted", ""),
+            "precedence": hdrs.get("precedence", ""),
             "subject": hdrs.get("subject", ""),
             "date": hdrs.get("date", ""),
             "snippet": md.get("snippet", ""),
@@ -4060,15 +4069,18 @@ def send_gmail_direct_message(
     body_text: str,
     thread_id: str = "",
     in_reply_to: str = "",
+    cc: str = "",
 ) -> Dict[str, Any]:
     token = get_gmail_access_token()
     if not token:
-        pc_res = execute_pc_bridge_tool("sendGmailMessage", {"to": to, "subject": subject, "bodyText": body_text})
+        pc_res = execute_pc_bridge_tool("sendGmailMessage", {"to": to, "cc": cc, "subject": subject, "bodyText": body_text})
         return pc_res or {"success": False, "error": "GMAIL_REFRESH_TOKEN not configured."}
     try:
         from email.message import EmailMessage
         msg = EmailMessage()
         msg["To"] = to
+        if cc and cc.strip():
+            msg["Cc"] = cc.strip()
         msg["Subject"] = subject
         if in_reply_to:
             msg["In-Reply-To"] = in_reply_to
@@ -7653,12 +7665,51 @@ def _triage_business_email_goal(sender: str, subject: str, body: str, phone: str
                     }
         except Exception as err:
             print(f"[CloudEmailTriage] Gemini triage notice: {err}")
-    clean_subj = subject.strip()[:120] or "आपके ईमेल"
-    return {
-        "classification": "BUSINESS_OPPORTUNITY",
-        "contactName": sender.split("<")[0].strip() or phone,
-        "goal": f"अमन टेक सॉल्यूशंस (anshuka.in) की ओर से '{clean_subj}' ईमेल के संदर्भ में विनम्रता से बात करें, मुख्य विवरण कन्फर्म करें और आगे का स्टेटस जानें।",
-    }
+    return None
+
+
+def _extract_email_addresses(header_val: str) -> List[str]:
+    """Extracts normalized lowercase email addresses from To/Cc/Reply-To headers."""
+    if not header_val:
+        return []
+    found = re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", header_val)
+    out: List[str] = []
+    seen = set()
+    for addr in found:
+        low = addr.strip().lower()
+        if low and low not in seen:
+            seen.add(low)
+            out.append(low)
+    return out
+
+
+def _is_gmail_ignored(sender_addr: str, subject: str, body: str) -> bool:
+    """Checks cloud ignore rules saved in gmail_ignore_rules_cloud.json."""
+    try:
+        if not os.path.exists(_GMAIL_IGNORE_CLOUD_FILE):
+            return False
+        with open(_GMAIL_IGNORE_CLOUD_FILE, "r", encoding="utf-8") as f:
+            rules = json.load(f)
+        if not isinstance(rules, list):
+            return False
+        low_sender = (sender_addr or "").lower()
+        domain_part = low_sender.split("@", 1)[1] if "@" in low_sender else ""
+        combined = f"{subject}\n{body}".lower()
+        for rule in rules:
+            if not isinstance(rule, dict):
+                continue
+            r_sender = str(rule.get("sender") or "").strip().lower()
+            r_domain = str(rule.get("domain") or "").strip().lower()
+            r_kw = str(rule.get("keyword") or "").strip().lower()
+            if r_sender and r_sender in low_sender:
+                return True
+            if r_domain and (r_domain == domain_part or r_domain in domain_part):
+                return True
+            if r_kw and r_kw in combined:
+                return True
+    except Exception:
+        pass
+    return False
 
 
 _CLOUD_REPLIED_THREADS: Dict[str, float] = {}
@@ -7670,15 +7721,19 @@ def _draft_cloud_email_reply(
     subject: str,
     body: str,
     thread_turns: List[str],
+    cc_recipients: Optional[List[str]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Generates a clean, concise 24/7 email reply via Gemini without GPS/boilerplate stuffing."""
     combined = f"{subject}\n{body}".lower()
-    # Hard skip automated/receipt/ticket-ack/OTP emails
+    # Hard skip automated/receipt/ticket-ack/OTP emails (English + Hindi)
     auto_skip_phrases = (
         "otp", "one time password", "verification code", "your query is being attended",
         "unique reference number", "ticket number -", "within 1 working day",
-        "do not reply to this email", "please do not reply", "automatically generated",
-        "payment confirmation", "transaction alert", "order delivered", "out for delivery",
+        "acknowledge the receipt of your email", "interaction reference number, within 24 hours",
+        "do not reply to this email", "please do not reply", "do not reply", "automatically generated",
+        "system generated", "auto-generated", "unattended mailbox", "no longer monitored",
+        "payment confirmation", "payment declined", "payment failed", "पेमेंट अस्वीकार",
+        "transaction alert", "order delivered", "order cancelled", "out for delivery",
         "unsubscribe", "security alert", "password reset", "out of office",
     )
     if any(p in combined for p in auto_skip_phrases):
@@ -7688,17 +7743,20 @@ def _draft_cloud_email_reply(
     if not api_key:
         return None
     turns_txt = "\n".join(thread_turns[-4:]) if thread_turns else "No previous turns in thread."
+    cc_note = f"Reply-All CC recipients: {', '.join(cc_recipients)}" if cc_recipients else "No CC recipients."
     prompt = (
         "You are Rahu AI, the autonomous email assistant for Aman Kumar (Aman Tech Solutions / ANSHUKA, https://anshuka.in).\n"
         "Decide whether this incoming email from a real human/business needs a reply right now, and if YES, write a concise, natural, polite reply.\n"
         "STRICT RULES:\n"
-        "- Return shouldReply=false for automated notifications, newsletters, receipts, OTPs, security alerts, or bank ticket acknowledgments with no specific question/action.\n"
+        "- Return shouldReply=false for automated notifications, newsletters, receipts, payment-declined notices, OTPs, security alerts, or bank ticket acknowledgments with no specific human question/action.\n"
+        "- Address ONLY the person who signed the latest incoming email; if unsigned (e.g. 'Dear Sir/Madam'), address the team/company (e.g. 'Dear Axis Bank Team'), NEVER reuse an old agent's name from earlier in the thread.\n"
+        "- IMPORTANT BUSINESS CONTEXT: Aman Tech Solutions (MSME, Delhi, contact +91 7048993866) is applying for a NEW Business Current Account + API Banking (Payouts, eNACH/UPI AutoPay, Collections) with banks (Axis Bank, RBL Bank, ICICI Bank). If a bank asks for 'last 4 digits of account number' or 'Customer ID' assuming an existing account, explicitly clarify that we do NOT have an existing account/Customer ID yet because this is a NEW Current Account + API Banking onboarding request, and request escalation to a Delhi/NCR Business/Corporate API Onboarding RM.\n"
         "- Do NOT repeat full company address blocks, phone lists, Udyam numbers, or websites if already present in the thread history.\n"
         "- NEVER include raw GPS Latitude/Longitude coordinates or 'geo:' URIs unless the sender explicitly asked for GPS coordinates.\n"
         "- Keep the reply short, direct, and tailored ONLY to what the sender just asked or requested.\n"
         "- Match the sender's language (Hindi or English naturally).\n"
         "- Sign as:\nBest regards,\nAman Kumar\nProprietor, Aman Tech Solutions\n"
-        f"\nThread History:\n{turns_txt}\n"
+        f"\n{cc_note}\nThread History:\n{turns_txt}\n"
         f"\nLatest Incoming Email:\nFrom: {sender}\nSubject: {subject}\nBody:\n{body[:2200]}\n\n"
         'Respond STRICTLY in JSON: {"shouldReply": true|false, "replyBody": "...", "reason": "short reason"}'
     )
@@ -7831,7 +7889,11 @@ async def run_cloud_autonomous_tick(trigger: str = "loop") -> Dict[str, Any]:
         now_sec = time.time()
         if now_sec - _LAST_CLOUD_GMAIL_SCAN_TS >= 240:
             _LAST_CLOUD_GMAIL_SCAN_TS = now_sec
-            gmail_res = await asyncio.to_thread(fetch_gmail_direct_messages, "in:inbox is:unread newer_than:2d", 6)
+            gmail_res = await asyncio.to_thread(
+                fetch_gmail_direct_messages,
+                "in:inbox is:unread -category:promotions -category:social newer_than:3d",
+                12,
+            )
             msgs = (gmail_res or {}).get("messages") or []
             if isinstance(msgs, list):
                 summary["emailsScanned"] = len(msgs)
@@ -7840,9 +7902,16 @@ async def run_cloud_autonomous_tick(trigger: str = "loop") -> Dict[str, Any]:
                     sender_raw = str(m.get("from") or "")
                     sender_email_m = re.search(r"<([^>]+)>", sender_raw)
                     sender_addr = (sender_email_m.group(1) if sender_email_m else sender_raw).strip().lower()
-                    if not mid or sender_addr in _OWNER_SELF_EMAILS:
+                    if not mid or not sender_addr or sender_addr in _OWNER_SELF_EMAILS:
                         continue
-                    if m.get("hasUnsubscribe") or any(x in sender_addr for x in ("noreply", "no-reply", "donotreply", "mailer-daemon", "notifications@", "alerts@")):
+                    if m.get("hasUnsubscribe") or m.get("isAutoSubmitted") or any(
+                        x in sender_addr
+                        for x in (
+                            "noreply", "no-reply", "no_reply", "do-not-reply", "donotreply",
+                            "mailer-daemon", "postmaster@", "notifications@", "notification@",
+                            "alerts@", "payments-update@", "updates@", "automated@", "bounce@",
+                        )
+                    ):
                         continue
 
                     full_m = await asyncio.to_thread(read_gmail_direct_message, mid)
@@ -7851,11 +7920,29 @@ async def run_cloud_autonomous_tick(trigger: str = "loop") -> Dict[str, Any]:
                     labels = full_m.get("labelIds") or []
                     if "SENT" in labels or "DRAFT" in labels:
                         continue
+                    auto_sub_full = str(full_m.get("autoSubmitted") or "").strip().lower()
+                    prec_full = str(full_m.get("precedence") or "").strip().lower()
+                    if (auto_sub_full and auto_sub_full != "no") or prec_full in ("bulk", "list", "junk"):
+                        continue
                     thread_id = str(full_m.get("threadId") or m.get("threadId") or "").strip()
                     msg_id_hdr = str(full_m.get("messageIdHeader") or "").strip()
                     subj = str(full_m.get("subject") or m.get("subject") or "")
                     body = str(full_m.get("body") or m.get("snippet") or "")
+                    if _is_gmail_ignored(sender_addr, subj, body):
+                        continue
                     phones = _extract_external_phones(f"{subj}\n{body}")
+
+                    # Reply-All recipient resolution (respects Reply-To + preserves To/Cc peers)
+                    reply_to_addrs = _extract_email_addresses(str(full_m.get("replyTo") or ""))
+                    primary_to = next((a for a in reply_to_addrs if a not in _OWNER_SELF_EMAILS), sender_addr)
+                    cc_candidates = (
+                        _extract_email_addresses(str(full_m.get("to") or ""))
+                        + _extract_email_addresses(str(full_m.get("cc") or ""))
+                    )
+                    cc_list = []
+                    for addr in cc_candidates:
+                        if addr not in _OWNER_SELF_EMAILS and addr != primary_to and addr not in cc_list:
+                            cc_list.append(addr)
 
                     # 2a. Check thread state before claiming/replying (never double-reply if we spoke last)
                     thread_state = await asyncio.to_thread(fetch_gmail_thread_state, thread_id) if thread_id else {"lastIsOutbound": False, "turns": []}
@@ -7889,22 +7976,24 @@ async def run_cloud_autonomous_tick(trigger: str = "loop") -> Dict[str, Any]:
                             subj,
                             body,
                             thread_state.get("turns") or [],
+                            cc_list,
                         )
                         if draft_res and draft_res.get("shouldReply") and draft_res.get("replyBody"):
                             re_subj = subj if subj.lower().startswith("re:") else f"Re: {subj}"
                             send_res = await asyncio.to_thread(
                                 send_gmail_direct_message,
-                                sender_addr,
+                                primary_to,
                                 re_subj,
                                 draft_res["replyBody"],
                                 thread_id,
                                 msg_id_hdr,
+                                ", ".join(cc_list),
                             )
                             if isinstance(send_res, dict) and send_res.get("success"):
                                 if thread_id:
                                     _CLOUD_REPLIED_THREADS[thread_id] = now_sec
                                 summary["emailsReplied"] += 1
-                                print(f"[CloudEmailAutoReply] Sent 24/7 reply to {sender_addr} (thread={thread_id}): {draft_res.get('reason')}")
+                                print(f"[CloudEmailAutoReply] Sent 24/7 reply to {primary_to} cc={cc_list} (thread={thread_id}): {draft_res.get('reason')}")
 
                     # 2c. Voice call follow-up triage (only if external phone number is present)
                     if not phones:
