@@ -792,9 +792,8 @@ class CloudDeviceBridgeManager:
             "staleMinutes": stale_min,
             "distanceHomeMeters": dist_home,
             "distanceOfficeMeters": dist_work,
-            "recommendedLocationMode": "HOME_OFF_DAY" if can_home_today else ("WORK_COUNTER_QUICK" if code == "ON_DUTY_AT_WORK" else "HOME_EVENING_OR_OFF_DAY"),
+            "recommendedLocationMode": "HOME_OFF_DAY" if can_home_today else "HOME_EVENING_OR_OFF_DAY",
             "publicAreaHome": "Shahbad Dairy / Prahladpur, Rohini (North West Delhi - 110042)",
-            "publicAreaWork": "HM Enterprises, Shop No. 36, E-Block DDA Market, Prashant Vihar, Rohini (110085)",
             "exactHomeAddress": str(home_z.get("address") or DEFAULT_HOME_ZONE["address"]),
         }
 
@@ -809,6 +808,7 @@ class CloudDeviceBridgeManager:
         self,
         visitor_name: str = "",
         organization: str = "",
+        designation: str = "",
         phone: str = "",
         email: str = "",
         channel: str = "phone",
@@ -853,27 +853,31 @@ class CloudDeviceBridgeManager:
             "agreedByOwner": bool(agreed_by_owner or prev_cp.get("agreedByOwner")),
         }
         has_pretext = bool(new_cp["pretextSummary"] and new_cp["visitorQuestion"] and new_cp["ownerAnswer"])
+        final_desig = (designation or (existing or {}).get("designation") or "").strip()
+        is_senior_auth = bool(final_desig)
 
         resolved_status = (status or "").strip().upper()
         if not resolved_status:
             prev_status = str((existing or {}).get("status") or "").upper()
             if prev_status in ("INTIMATED_TODAY", "CONFIRMED", "COMPLETED", "CANCELLED"):
                 resolved_status = prev_status
-            elif has_pretext and new_cp["agreedByVisitor"]:
+            elif has_pretext and new_cp["agreedByVisitor"] and is_senior_auth:
                 resolved_status = "READY_FOR_OFF_DAY_INTIMATION"
             else:
                 resolved_status = "INVITED_AWAITING_PRETEXT"
 
-        reveal_exact = bool(has_pretext and resolved_status in ("INTIMATED_TODAY", "CONFIRMED"))
+        reveal_exact = bool(has_pretext and is_senior_auth and resolved_status in ("INTIMATED_TODAY", "CONFIRMED"))
         record = {
             "id": (existing or {}).get("id") or f"appt_{now_ms}_{secrets.token_hex(3)}",
             "visitorName": clean_name,
             "organization": (organization or (existing or {}).get("organization") or "").strip(),
+            "designation": final_desig,
+            "seniorAuthorityVerified": is_senior_auth,
             "phone": (phone or (existing or {}).get("phone") or "").strip(),
             "email": clean_email or str((existing or {}).get("email") or ""),
             "channel": (channel or (existing or {}).get("channel") or "phone").strip().lower(),
             "meetingGoal": (meeting_goal or (existing or {}).get("meetingGoal") or "").strip(),
-            "locationMode": (location_mode or (existing or {}).get("locationMode") or "HOME_OFF_DAY").strip().upper(),
+            "locationMode": "HOME_OFF_DAY",
             "noticeLeadMinutes": max(15, int(notice_lead_minutes or (existing or {}).get("noticeLeadMinutes") or 60)),
             "preferredWindow": (preferred_window or (existing or {}).get("preferredWindow") or "").strip(),
             "coverPretext": new_cp,

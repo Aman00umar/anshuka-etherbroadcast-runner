@@ -1573,12 +1573,13 @@ async def _push_appointment_card_to_phone(appt: Dict[str, Any], avail: Dict[str,
     cp = appt.get("coverPretext") or {}
     who = appt.get("visitorName") or "आगंतुक"
     org = f" ({appt.get('organization')})" if appt.get('organization') else ""
+    desig = str(appt.get("designation") or "").strip()
     pretext = cp.get("pretextSummary") or "विज़िट संदर्भ तय किया जा रहा है"
     vq = cp.get("visitorQuestion") or "—"
     oa = cp.get("ownerAnswer") or "—"
-    loc_label = "प्रशांत विहार काउंटर (₹2 फोटोस्टेट / प्रिंट परिचय)" if appt.get("locationMode") == "WORK_COUNTER_QUICK" else "घर (छुट्टी कन्फर्म होने पर)"
+    loc_label = "शाहबाद डेयरी निवास (केवल कन्फर्म ऑफ-डे / होम विंडो पर)"
     st_map = {
-        "INVITED_AWAITING_PRETEXT": "⏳ परिचय व समय प्रतीक्षित",
+        "INVITED_AWAITING_PRETEXT": "⏳ अथॉरिटी / संदर्भ प्रतीक्षित",
         "READY_FOR_OFF_DAY_INTIMATION": "🟡 छुट्टी इंटिमेशन के लिए तैयार",
         "INTIMATED_TODAY": "📩 आज की इंटिमेशन भेजी गई",
         "CONFIRMED": "✅ मीटिंग कन्फर्म",
@@ -1587,10 +1588,11 @@ async def _push_appointment_card_to_phone(appt: Dict[str, Any], avail: Dict[str,
     }
     st_hi = st_map.get(str(appt.get("status") or ""), str(appt.get("status") or ""))
     title = headline or f"📅 अपॉइंटमेंट: {who}{org} [{st_hi}]"
-    summary = f"स्थान: {loc_label} • संदर्भ: {pretext[:70]}"
+    summary = f"{('पद: ' + desig + ' • ') if desig else ''}स्थान: {loc_label} • संदर्भ: {pretext[:60]}"
     detailed = (
         f"आगंतुक: {who}{org}\n"
-        f"संपर्क: {appt.get('phone') or appt.get('email') or '—'}\n"
+        + (f"👔 पद / अधिकार: {desig}\n" if desig else "👔 पद / अधिकार: अभी कन्फर्म नहीं (सीनियर अथॉरिटी आवश्यक)\n")
+        + f"संपर्क: {appt.get('phone') or appt.get('email') or '—'}\n"
         f"स्टेटस: {st_hi}\n"
         f"स्थान नियम: {loc_label} (नोटिस: ~{appt.get('noticeLeadMinutes', 60)} मिनट)\n"
         f"आज की लाइव उपलब्धता: {avail.get('labelHi')}\n\n"
@@ -1611,10 +1613,11 @@ async def _push_appointment_card_to_phone(appt: Dict[str, Any], avail: Dict[str,
             "appointmentId": appt.get("id"),
             "visitorName": who,
             "organization": appt.get("organization") or "",
+            "designation": desig,
             "phone": appt.get("phone") or "",
             "email": appt.get("email") or "",
             "status": appt.get("status") or "",
-            "locationMode": appt.get("locationMode") or "HOME_OFF_DAY",
+            "locationMode": "HOME_OFF_DAY",
             "pretextSummary": pretext,
             "visitorQuestion": vq,
             "ownerAnswer": oa,
@@ -1697,6 +1700,7 @@ async def post_mobile_appointment_action(request: Request):
             appointment_id=appt_id,
             visitor_name=str(body.get("visitorName") or ""),
             organization=str(body.get("organization") or ""),
+            designation=str(body.get("designation") or ""),
             phone=str(body.get("phone") or ""),
             email=str(body.get("email") or ""),
             channel=str(body.get("channel") or "app"),
@@ -5495,11 +5499,12 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "  * FAMILY & FATHER (पिताजी) GREETING RULE: When Father (पिताजी / Dinesh Kumar Ji) or family calls, greet with warm respect ('प्रणाम पिताजी! मैं राहु बोल रहा हूँ, बताइए क्या आज्ञा है — मैं यहीं सब संभाल रहा हूँ।'). NEVER say 'अमन अभी व्यस्त हैं'! Answer everything directly, share live location/travel status immediately via 'get_live_location' if asked, and only connect/mention Aman personally if they specifically ask to speak to Aman directly.\n"
                 "- PROACTIVE AUTONOMOUS BUSINESS LEADERSHIP RULE (END-TO-END RESOLUTION):\n"
                 "  * You are the Autonomous Executive & Business Lead representing Aman Tech Solutions (anshuka.in). Handle business, vendor, hardware (e.g. GSM / 4G VoLTE Gateway), and client inquiries end-to-end right on the call! Acknowledge Aman Tech Solutions' inquiry/email, state technical/commercial needs clearly, ask 1-2 crisp qualifying questions per turn, and confirm next concrete steps.\n"
-                "  * IN-PERSON INVITATION, LOCATION AVAILABILITY & BRIEF VISIT REFERENCE PROTOCOL:\n"
-                "    - TONE RULE: Be calm, poised, and executive — NEVER sound overly eager, pleading, or secretive, and NEVER use negative words like 'excuse', 'pretext', or 'बहाना' with external callers.\n"
-                "    - When a bank/vendor invites Aman to visit an external branch before having met in person, politely state that for security/authenticity we prefer not to travel to unfamiliar branches; if they require an in-person verification, they are welcome to schedule a brief visit on an available appointment.\n"
-                "    - Explain Aman's dynamic 7-day schedule calmly (leaves home ~9:00 AM for Prashant Vihar by 9:30 AM; offs vary by work): whenever GPS confirms an off-day past 9:30 AM IST, our system can notify them (~1-hour / same-day notice) for North West Delhi. Call 'check_owner_appointment_availability' before quoting status.\n"
-                "    - BEFORE sharing exact home address (only mention Shahbad Dairy / North West Delhi 110042 initially), ask them to confirm: (1) a clear, concise Visit Purpose / Document Hand-off (e.g., collecting/verifying onboarding forms, or for a quick 1-2 min introduction at Prashant Vihar shop counter such as picking up a ₹2 photocopy/printout without disrupting ongoing work), (2) the exact 1-line opening question/reference they will state on arrival, and (3) the exact 1-line answer/document Aman Ji should keep ready (so interactions remain smooth and dignified around family or colleagues). Save via 'manage_meeting_appointments'!\n"
+                "  * IN-PERSON INVITATION, HOME-ONLY & AUTHORIZED SENIOR OFFICIAL PROTOCOL:\n"
+                "    - TONE RULE: Be calm, poised, and executive — NEVER sound overly eager or defensive, and NEVER use words like 'excuse', 'pretext', or 'बहाना'.\n"
+                "    - STRICT LOCATION BOUNDARY: In-person meetings happen ONLY at Aman Ji's Shahbad Dairy residence (North West Delhi - 110042) by prior confirmed appointment. NEVER offer, mention, or disclose Prashant Vihar / daytime photostat workplace to any external caller — that workplace has zero connection to external visitors.\n"
+                "    - AUTHORIZED SENIOR DECISION-MAKER ONLY: Since we have not met in person yet, we do not visit external branches beforehand; instead, request ONLY a genuinely **authorized Senior Official / Relationship Manager / Branch Lead** (who holds direct decision-making authority and will also be Aman Ji's direct point-of-contact if he visits their branch later — never random junior runners or third-party field agents).\n"
+                "    - DYNAMIC OFF-DAY AVAILABILITY: Work runs 7 days a week; when mobile GPS confirms an off-day past 9:30 AM IST, Rahu notifies agreed senior visitors (~1-hour / same-day notice). Call 'check_owner_appointment_availability' first.\n"
+                "    - BEFORE sharing exact Shahbad Dairy house address, confirm: (1) Senior Officer's name, official designation & authority, (2) short/same-day notice feasibility, and (3) exact brief Visit Reference/Agenda, 1-line opening question they will state on arrival, and expected document/reply from Aman Ji. Save via 'manage_meeting_appointments'!\n"
                 "  * Only offer to connect Aman or schedule a follow-up if the caller explicitly insists on speaking to Aman personally for final sign-off.\n"
                 "  * Call 'get_gmail_messages' directly (24/7 Cloud) if they mention an email.\n"
                 "- STRICT NO-HOLD-ILLUSION RULE:\n"
@@ -5550,7 +5555,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "  * YouTube Channel & Comments: call 'get_youtube_updates' (checks video visibility private/unlisted/public and recent comments), 'reply_youtube_comment' (posts reply directly), and 'set_youtube_video_privacy' (publishes videos to 'public').\n"
                 "  * Google Contacts & Drive Memory: call 'sync_google_contacts' to refresh caller-ID contacts from Google Contacts, and call 'search_drive_knowledge' whenever Aman asks about documents, files, or background details indexed from Google Drive.\n"
                 "  * Rooted SIM Call Summaries & Voice Recordings (Jio or ANY rooted SIM): call 'get_rooted_call_summaries' whenever Aman asks what calls Rahu attended or asks for call summaries/recordings.\n"
-                "  * Live Location, Travel, Nearby Places & Turn-by-Turn / Live DTC Bus Navigation: call 'get_live_location' for Aman's live GPS & movement summary, 'analyze_owner_location_patterns' for Home/Office zones, 'check_owner_appointment_availability' to check whether today is a Home Off-Day (at home past 9:30 AM IST) or Prashant Vihar Duty Day plus pending visitor pretexts, 'manage_meeting_appointments' to create/confirm/intimate discreet Cover-Pretext Q&A appointments, 'search_nearby_places' for nearby hospitals/pharmacies/ATMs/metro/markets around Aman or a given place, 'get_live_dtc_buses' for REAL-TIME live GPS tracking of approaching Delhi DTC/DIMTS buses (current stop, stops away, live ETA, boarding stop, and exact alighting stop), and 'get_directions' for real Google Maps routes (including travel_mode='TRANSIT', transit_mode='BUS').\n"
+                "  * Live Location, Travel, Nearby Places & Turn-by-Turn / Live DTC Bus Navigation: call 'get_live_location' for Aman's live GPS & movement summary, 'analyze_owner_location_patterns' for Home/Office zones, 'check_owner_appointment_availability' to check whether today is a Home Off-Day (at home past 9:30 AM IST) or Duty Day plus scheduled senior-official visits, 'manage_meeting_appointments' to create/confirm/intimate Home-only Senior-Officer Visit Reference Q&A appointments, 'search_nearby_places' for nearby hospitals/pharmacies/ATMs/metro/markets around Aman or a given place, 'get_live_dtc_buses' for REAL-TIME live GPS tracking of approaching Delhi DTC/DIMTS buses (current stop, stops away, live ETA, boarding stop, and exact alighting stop), and 'get_directions' for real Google Maps routes (including travel_mode='TRANSIT', transit_mode='BUS').\n"
                 "  * SutraDev Headless Coding Engine (UI-less conversational engineering): call 'sutradev_get_status', 'sutradev_execute_tool' (read_file / apply_patch / run_shell with automatic pre-write checkpoints), 'sutradev_verify_build', or 'sutradev_rollback_checkpoint' whenever Aman asks to inspect code, build/fix features, verify tests, or roll back changes.\n"
                 "  * Voice Switching ('switch_voice'): Your default voice is Male ('Puck'). Whenever Master Aman or a caller asks you to change/switch your voice (e.g., 'आवाज़ बदलो', 'दूसरी मेल वॉइस में बोलो', 'फीमेल वॉइस में बोलो', 'heavy/deep voice रखो', 'Charon/Fenrir/Orus/Aoede वॉइस लगाओ'), IMMEDIATELY call 'switch_voice'.\n"
                 "  * Scheduled Callbacks / Timers (1 hour, 2 hours, etc.) & Calling Aman's Secondary Number: call 'schedule_recall' (supports delivery_mode='in_app' or 'cellular_sim' + target_phone) OR 'call_owner_phone' for an immediate SIM call to Aman's alternate number.\n"
@@ -5901,7 +5906,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
             live_tools.extend([
                 types.FunctionDeclaration(
                     name="check_owner_appointment_availability",
-                    description="Evaluates Aman Ji's live mobile GPS + 9:30 AM IST duty rule to tell whether today is a Home Off-Day or Prashant Vihar Work Day, plus lists scheduled appointments and Cover Pretext Q&As.",
+                    description="Evaluates Aman Ji's live mobile GPS + 9:30 AM IST duty rule to tell whether today is a Home Off-Day or Busy Work Day, plus lists scheduled Senior Officer home appointments and Visit Reference Q&As.",
                     behavior="NON_BLOCKING",
                     parameters={
                         "type": "OBJECT",
@@ -5912,26 +5917,27 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 ),
                 types.FunctionDeclaration(
                     name="manage_meeting_appointments",
-                    description="Creates/updates/confirms/intimates discreet in-person appointments using the Cover-Pretext ('बहाना + Visitor Q + Owner Answer') architecture and pushes cheat-sheet cards to Aman Ji's mobile app.",
+                    description="Creates/updates/confirms/intimates Shahbad Dairy home-only appointments strictly for authorized senior officials with agreed Visit Reference Q&A, pushing cards to Aman Ji's mobile app.",
                     behavior="NON_BLOCKING",
                     parameters={
                         "type": "OBJECT",
                         "properties": {
                             "action": {"type": "STRING", "description": "'upsert', 'intimate_now', 'confirm', 'complete', 'cancel', or 'list'"},
                             "appointment_id": {"type": "STRING", "description": "Existing appointment ID if updating/confirming/intimating"},
-                            "visitor_name": {"type": "STRING", "description": "Visitor full name"},
+                            "visitor_name": {"type": "STRING", "description": "Senior official full name"},
                             "organization": {"type": "STRING", "description": "Company or bank name"},
+                            "designation": {"type": "STRING", "description": "Senior official title / authority (e.g. Corporate RM / Branch Manager)"},
                             "phone": {"type": "STRING", "description": "Visitor phone number"},
-                            "email": {"type": "STRING", "description": "Visitor email"},
-                            "meeting_goal": {"type": "STRING", "description": "Genuine purpose of visit (e.g. KYC onboarding or prototype delivery)"},
-                            "location_mode": {"type": "STRING", "description": "'HOME_OFF_DAY' (invited home on off-day) or 'WORK_COUNTER_QUICK' (brief ₹2 photostat/printout check at Prashant Vihar)"},
-                            "notice_lead_minutes": {"type": "INTEGER", "description": "How many minutes notice the visitor needs on an off-day (default: 60)"},
-                            "preferred_window": {"type": "STRING", "description": "Visitor's preferred arrival window"},
-                            "pretext_summary": {"type": "STRING", "description": "Discreet cover reason/errand visible to bystanders"},
-                            "visitor_question": {"type": "STRING", "description": "Exact simple opening line/question the visitor will ask on arrival"},
-                            "owner_answer": {"type": "STRING", "description": "Exact 1-line simple reply Aman Ji needs to give"},
-                            "token_item": {"type": "STRING", "description": "Item/token carried for realism (e.g. '₹2 photostat page' or 'KYC form')"},
-                            "agreed_by_visitor": {"type": "BOOLEAN", "description": "True if visitor agreed to the cover pretext Q&A"},
+                            "email": {"type": "STRING", "description": "Visitor official email"},
+                            "meeting_goal": {"type": "STRING", "description": "Genuine onboarding/decision goal"},
+                            "location_mode": {"type": "STRING", "description": "Strictly 'HOME_OFF_DAY' (Shahbad Dairy residence only)"},
+                            "notice_lead_minutes": {"type": "INTEGER", "description": "How many minutes notice the senior officer needs on an off-day (default: 60)"},
+                            "preferred_window": {"type": "STRING", "description": "Preferred arrival window"},
+                            "pretext_summary": {"type": "STRING", "description": "Brief official visit purpose / document hand-off"},
+                            "visitor_question": {"type": "STRING", "description": "Exact 1-line opening question/reference the officer will state on arrival"},
+                            "owner_answer": {"type": "STRING", "description": "Exact 1-line reply/document Aman Ji should keep ready"},
+                            "token_item": {"type": "STRING", "description": "Official document or reference carried"},
+                            "agreed_by_visitor": {"type": "BOOLEAN", "description": "True if senior officer confirmed visit reference Q&A"},
                             "auto_intimate_on_off_day": {"type": "BOOLEAN", "description": "Whether Rahu should automatically send off-day intimation after 9:30 AM confirmation"}
                         },
                         "required": ["action"]
@@ -6780,6 +6786,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                         appointment_id=aid_arg,
                                                         visitor_name=str(c_args.get("visitor_name") or ""),
                                                         organization=str(c_args.get("organization") or ""),
+                                                        designation=str(c_args.get("designation") or ""),
                                                         phone=str(c_args.get("phone") or caller_number or ""),
                                                         email=str(c_args.get("email") or ""),
                                                         channel="phone" if is_in_call else "voice_owner",
@@ -8043,11 +8050,12 @@ def _draft_cloud_email_reply(
         "- Return shouldReply=false for automated notifications, newsletters, receipts, payment-declined notices, OTPs, security alerts, or bank ticket acknowledgments with no specific human question/action.\n"
         "- Address ONLY the person who signed the latest incoming email; if unsigned (e.g. 'Dear Sir/Madam'), address the team/company (e.g. 'Dear Axis Bank Team'), NEVER reuse an old agent's name from earlier in the thread.\n"
         "- IMPORTANT BUSINESS CONTEXT: Aman Tech Solutions (MSME, Delhi, contact +91 7048993866) is applying for a NEW Business Current Account + API Banking (Payouts, eNACH/UPI AutoPay, Collections) with banks (Axis Bank, RBL Bank, ICICI Bank). If a bank asks for 'last 4 digits of account number' or 'Customer ID' assuming an existing account, explicitly clarify that we do NOT have an existing account/Customer ID yet because this is a NEW Current Account + API Banking onboarding request, and request escalation to a Delhi/NCR Business/Corporate API Onboarding RM.\n"
-        "- IN-PERSON VISIT / BRANCH INVITATION & POISED APPOINTMENT PROTOCOL:\n"
-        "  * TONE RULE: Be calm, dignified, and matter-of-fact — NEVER sound eager, begging, or defensive, and NEVER use words like 'excuse', 'pretext', or 'बहाना' in the email.\n"
-        "  * If they invite Aman to visit their branch/office in person before having met face-to-face: politely decline travelling to unfamiliar branches beforehand, and calmly let them know that if an in-person verification/introduction is needed from their end, their Delhi/NCR representative is welcome to schedule a brief appointment at our North West Delhi location (subject to live schedule availability).\n"
-        "  * Explain our **dynamic schedule** neutrally: Aman works 7 days a week (~9:00 AM–evening at Prashant Vihar; offs vary with work), so we operate by confirmed availability intimation rather than fixed weekend dates. Share today's status naturally without raw GPS.\n"
-        "  * Ask them to confirm **prior to final address sharing** (mention only Rohini / Shahbad Dairy, North West Delhi 110042 initially): (1) whether same-day/short-notice or a brief counter check works for them, and (2) their exact **Visit Reference, Opening Question, and Expected Document/Reply** (e.g., which specific KYC copy/printout reference they will ask for and what brief response Aman should keep ready — keeping interactions smooth and concise in household/work surroundings).\n"
+        "- IN-PERSON VISIT / BRANCH INVITATION — SHAHBAD DAIRY RESIDENCE & AUTHORIZED SENIOR ONLY:\n"
+        "  * TONE RULE: Calm, poised, and executive — NEVER sound eager, pleading, or defensive, and NEVER use negative words like 'excuse', 'pretext', or 'बहाना'.\n"
+        "  * STRICT LOCATION BOUNDARY: In-person meetings are strictly hosted ONLY at Aman's Shahbad Dairy residence (North West Delhi - 110042) on confirmed appointments. NEVER mention or suggest Prashant Vihar or any daytime work counter — that location has zero connection to visitors.\n"
+        "  * SENIOR DECISION-MAKER ONLY: When a bank/company asks Aman to visit their branch before having met in person, politely decline travelling beforehand; instead invite **an authorized Senior Official / Corporate RM / Branch Lead** (someone with direct decision-making authority who will also serve as Aman's recognized contact if Aman later visits their branch — never third-party runners or junior field agents) to visit Shahbad Dairy by appointment.\n"
+        "  * EXPLAIN DYNAMIC SCHEDULE: Off-days vary across Aman's 7-day schedule; once mobile availability confirms an off-day past 9:30 AM IST, our system sends same-day / ~1-hour notice. Share today's status neutrally without raw GPS.\n"
+        "  * PRIOR TO FINAL ADDRESS SHARING: Ask them to confirm (1) the Senior Officer's name & designation/authority, (2) short-notice / off-day feasibility, and (3) exact brief Visit Reference, 1-line opening question, and document/response Aman should keep ready.\n"
         "- Do NOT repeat full company address blocks, phone lists, Udyam numbers, or websites if already present in the thread history.\n"
         "- NEVER include raw GPS Latitude/Longitude coordinates or 'geo:' URIs unless the sender explicitly asked for GPS coordinates.\n"
         "- Keep the reply short, direct, and tailored ONLY to what the sender just asked or requested.\n"
@@ -8056,7 +8064,7 @@ def _draft_cloud_email_reply(
         f"\n{avail_note}\n{cc_note}\nThread History:\n{turns_txt}\n"
         f"\nLatest Incoming Email:\nFrom: {sender}\nSubject: {subject}\nBody:\n{body[:2200]}\n\n"
         'Respond STRICTLY in JSON: {"shouldReply": true|false, "replyBody": "...", "reason": "short reason", '
-        '"appointmentUpdate": {"hasVisitOrInvite": true|false, "visitorName": "", "organization": "", "locationMode": "HOME_OFF_DAY|WORK_COUNTER_QUICK", "noticeLeadMinutes": 60, "preferredWindow": "", "pretextSummary": "", "visitorQuestion": "", "ownerAnswer": "", "agreedByVisitor": false}}'
+        '"appointmentUpdate": {"hasVisitOrInvite": true|false, "visitorName": "", "organization": "", "designation": "", "locationMode": "HOME_OFF_DAY", "noticeLeadMinutes": 60, "preferredWindow": "", "pretextSummary": "", "visitorQuestion": "", "ownerAnswer": "", "agreedByVisitor": false}}'
     )
     try:
         r = requests.post(
@@ -8318,6 +8326,7 @@ async def run_cloud_autonomous_tick(trigger: str = "loop") -> Dict[str, Any]:
                             saved_appt = bridge_manager.upsert_appointment(
                                 visitor_name=str(appt_upd.get("visitorName") or sender_raw.split("<")[0].strip() or sender_addr),
                                 organization=str(appt_upd.get("organization") or ""),
+                                designation=str(appt_upd.get("designation") or ""),
                                 phone=phones[0] if phones else "",
                                 email=primary_to,
                                 channel="email",
