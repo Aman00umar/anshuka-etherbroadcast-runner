@@ -752,20 +752,20 @@ class CloudDeviceBridgeManager:
             evening_ok = False
         elif (9 * 60 + 30 <= mins < 20 * 60 + 30) and at_home_now and not visited_office_today and not left_home_after_0900:
             code = "OFF_DAY_AT_HOME_CONFIRMED"
-            label_hi = "आज छुट्टी कन्फर्म (सुबह 9:30 के बाद भी घर पर हैं) — पूरे दिन घर पर प्री-अग्रीड बहाने के साथ अपॉइंटमेंट के लिए उपलब्ध"
-            label_en = "Off-Day Confirmed (at home past 9:30 AM IST) — available today at North West Delhi home for pre-coordinated appointments with agreed cover pretext"
+            label_hi = "आज छुट्टी कन्फर्म (सुबह 9:30 के बाद भी घर पर हैं) — तय परिचय व समय के अनुसार घर पर अपॉइंटमेंट संभव"
+            label_en = "Off-Day Confirmed (at home past 9:30 AM IST) — available today at North West Delhi home for pre-coordinated appointments"
             can_home_today = True
             evening_ok = True
         elif at_work_now or ((9 * 60 <= mins < 19 * 60 + 30) and (visited_office_today or left_home_after_0900)):
             code = "ON_DUTY_AT_WORK"
-            label_hi = "आज प्रशांत विहार जॉब पर ड्यूटी / व्यस्त हैं — दिन में घर पर उपलब्ध नहीं; केवल प्री-अग्रीड शाम विज़िट या काउंटर पर ₹2 फोटोस्टेट बहाने से संक्षिप्त मुलाकात संभव"
-            label_en = "On Duty at Prashant Vihar workplace — NOT available at home during the day; either wait for an off-day intimation OR coordinate a brief pre-agreed counter check / evening slot"
+            label_hi = "आज प्रशांत विहार कार्यस्थल पर ड्यूटी में हैं — दिन में घर पर उपलब्ध नहीं; केवल तय ऑफ-डे या पूर्व-निर्धारित संक्षिप्त काउंटर परिचय संभव"
+            label_en = "On Duty at Prashant Vihar workplace — NOT available at home during daytime; coordinate an off-day appointment OR a brief pre-agreed counter check"
             can_home_today = False
             evening_ok = False
         elif mins >= 19 * 60 + 30 and at_home_now:
             code = "EVENING_HOME_RETURNED"
-            label_hi = "शाम/रात को जॉब से घर लौट आए हैं — केवल पहले से तय और प्रीटेक्स्ट-कन्फर्म मीटिंग संभव"
-            label_en = "Returned home for the evening — only brief pre-confirmed appointments with agreed cover pretext possible"
+            label_hi = "शाम/रात को जॉब से घर लौट आए हैं — केवल पूर्व-निर्धारित और कन्फर्म विज़िट ही संभव"
+            label_en = "Returned home for the evening — only pre-confirmed appointments with agreed visit reference possible"
             can_home_today = False
             evening_ok = True
         else:

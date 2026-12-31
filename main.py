@@ -1569,16 +1569,16 @@ async def get_mobile_attended_calls(limit: int = 30):
 
 
 async def _push_appointment_card_to_phone(appt: Dict[str, Any], avail: Dict[str, Any], headline: str = "") -> None:
-    """Broadcasts an appointment + cover-pretext Q&A cheat-sheet card to Aman's mobile app."""
+    """Broadcasts an appointment + Visit Reference Q&A cheat-sheet card to Aman's mobile app."""
     cp = appt.get("coverPretext") or {}
     who = appt.get("visitorName") or "आगंतुक"
-    org = f" ({appt.get('organization')})" if appt.get("organization") else ""
-    pretext = cp.get("pretextSummary") or "बहाना तय किया जा रहा है"
+    org = f" ({appt.get('organization')})" if appt.get('organization') else ""
+    pretext = cp.get("pretextSummary") or "विज़िट संदर्भ तय किया जा रहा है"
     vq = cp.get("visitorQuestion") or "—"
     oa = cp.get("ownerAnswer") or "—"
-    loc_label = "प्रशांत विहार काउंटर (₹2 फोटोस्टेट)" if appt.get("locationMode") == "WORK_COUNTER_QUICK" else "घर (छुट्टी कन्फर्म होने पर)"
+    loc_label = "प्रशांत विहार काउंटर (₹2 फोटोस्टेट / प्रिंट परिचय)" if appt.get("locationMode") == "WORK_COUNTER_QUICK" else "घर (छुट्टी कन्फर्म होने पर)"
     st_map = {
-        "INVITED_AWAITING_PRETEXT": "⏳ बहाना / समय प्रतीक्षित",
+        "INVITED_AWAITING_PRETEXT": "⏳ परिचय व समय प्रतीक्षित",
         "READY_FOR_OFF_DAY_INTIMATION": "🟡 छुट्टी इंटिमेशन के लिए तैयार",
         "INTIMATED_TODAY": "📩 आज की इंटिमेशन भेजी गई",
         "CONFIRMED": "✅ मीटिंग कन्फर्म",
@@ -1587,17 +1587,17 @@ async def _push_appointment_card_to_phone(appt: Dict[str, Any], avail: Dict[str,
     }
     st_hi = st_map.get(str(appt.get("status") or ""), str(appt.get("status") or ""))
     title = headline or f"📅 अपॉइंटमेंट: {who}{org} [{st_hi}]"
-    summary = f"स्थान: {loc_label} • बहाना: {pretext[:70]}"
+    summary = f"स्थान: {loc_label} • संदर्भ: {pretext[:70]}"
     detailed = (
         f"आगंतुक: {who}{org}\n"
         f"संपर्क: {appt.get('phone') or appt.get('email') or '—'}\n"
         f"स्टेटस: {st_hi}\n"
         f"स्थान नियम: {loc_label} (नोटिस: ~{appt.get('noticeLeadMinutes', 60)} मिनट)\n"
         f"आज की लाइव उपलब्धता: {avail.get('labelHi')}\n\n"
-        f"🎭 तय बहाना (Pretext): {pretext}\n"
-        + (f"📦 सामान/टोकन: {cp.get('tokenItem')}\n" if cp.get("tokenItem") else "")
+        f"📋 तय विज़िट संदर्भ (Agenda): {pretext}\n"
+        + (f"📦 डॉक्यूमेंट/टोकन: {cp.get('tokenItem')}\n" if cp.get("tokenItem") else "")
         + f"❓ वो क्या पूछेंगे (Visitor Q): {vq}\n"
-        f"💬 आपको क्या बोलना है (Your Answer): {oa}"
+        f"💬 आपको तैयार जवाब (Your Answer): {oa}"
     )
     await bridge_manager.broadcast_mobile_event({
         "type": "appointment_update",
@@ -1623,26 +1623,26 @@ async def _push_appointment_card_to_phone(appt: Dict[str, Any], avail: Dict[str,
 
 
 def _send_visitor_off_day_intimation(appt: Dict[str, Any], avail: Dict[str, Any], share_exact_address: bool = False) -> Dict[str, Any]:
-    """Sends same-day availability intimation via Email and/or WhatsApp preserving the agreed cover pretext Q&A."""
+    """Sends same-day availability intimation via Email and/or WhatsApp with agreed Visit Reference Q&A."""
     cp = appt.get("coverPretext") or {}
     if not (cp.get("pretextSummary") and cp.get("visitorQuestion") and cp.get("ownerAnswer")):
-        return {"success": False, "error": "Cannot intimate before Cover Pretext + Q&A are agreed with visitor."}
+        return {"success": False, "error": "Cannot intimate before Visit Reference & Q&A are confirmed by visitor."}
     visitor_name = appt.get("visitorName") or "Team"
     lead_min = int(appt.get("noticeLeadMinutes") or 60)
     today_str = avail.get("dateIst") or "today"
     area_or_addr = avail.get("exactHomeAddress") if share_exact_address else avail.get("publicAreaHome")
     msg_body = (
         f"Hello {visitor_name},\n\n"
-        f"Quick update regarding our planned meeting for {appt.get('meetingGoal') or 'onboarding / verification'}: "
-        f"Aman Kumar is at home today ({today_str}, past 9:30 AM IST check) and is available for the appointment.\n\n"
+        f"Regarding {appt.get('meetingGoal') or 'our scheduled onboarding verification'}: "
+        f"Aman Kumar happens to be at his Rohini / North West Delhi residence today ({today_str}) and can accommodate a brief visit.\n\n"
         f"Location: {area_or_addr}\n"
-        f"(Full exact doorstep details are shared/confirmed upon your ETA reply if not already finalized.)\n\n"
-        f"Agreed Discreet Cover Pretext & Q&A Reminder (important since family/others may be around):\n"
-        f"- Cover Reason: {cp.get('pretextSummary')}\n"
-        + (f"- Item/Reference: {cp.get('tokenItem')}\n" if cp.get("tokenItem") else "")
-        + f"- Opening Question you will ask: \"{cp.get('visitorQuestion')}\"\n"
-        f"- Simple Reply Aman Ji will give: \"{cp.get('ownerAnswer')}\"\n\n"
-        f"Please reply confirming your expected arrival window (within ~{lead_min} minutes notice or today's preferred slot) before starting.\n\n"
+        f"(Full doorstep coordinates/entry details are confirmed upon your ETA reply.)\n\n"
+        f"Confirmed Visit Reference & Agenda:\n"
+        f"- Purpose / Hand-off: {cp.get('pretextSummary')}\n"
+        + (f"- Document / Reference: {cp.get('tokenItem')}\n" if cp.get("tokenItem") else "")
+        + f"- Opening Point you will mention: \"{cp.get('visitorQuestion')}\"\n"
+        f"- Document / Response ready at our end: \"{cp.get('ownerAnswer')}\"\n\n"
+        f"Kindly reply with your confirmed ETA (keeping ~{lead_min} minutes prior confirmation) if your schedule permits today.\n\n"
         "Best regards,\nRahu AI (on behalf of Aman Kumar, Aman Tech Solutions)"
     )
     channels_sent: List[str] = []
@@ -4581,7 +4581,7 @@ _LIVE_TOOL_META = {
     "search_drive_knowledge": ("google", "Drive Knowledge", "Relational Memory", "Google Drive इंडेक्स्ड नॉलेज और मेटाडेटा खोज रहा है..."),
     "analyze_owner_location_patterns": ("telephony", "Location & Zones", "Presence Analyzer", "लोकेशन टाइमस्टैम्प्स और होम/ऑफिस/ट्रैवल पैटर्न एनालाइज कर रहा है..."),
     "check_owner_appointment_availability": ("telephony", "Location & Appointments", "Live Presence Rule", "फ़ोन लोकेशन और 9:30 AM ड्यूटी नियम से आज की उपलब्धता जांच रहा है..."),
-    "manage_meeting_appointments": ("telephony", "Appointments & Pretext", "Safe Visit Planner", "अपॉइंटमेंट और बहाना (Q&A) नियम अपडेट कर रहा है..."),
+    "manage_meeting_appointments": ("telephony", "Appointments & Reference", "Visit Planner", "अपॉइंटमेंट और विज़िट संदर्भ (Q&A) नियम अपडेट कर रहा है..."),
     "sutradev_get_status": ("coding", "SutraDev Headless", "PC Coding Core", "SutraDev हेडलेस कोडिंग इंजन और चेकपॉइंट्स चेक कर रहा है..."),
     "sutradev_execute_tool": ("coding", "SutraDev Headless", "PC Coding Core", "SutraDev से सुरक्षित कोड निरीक्षण / बदलाव कर रहा है..."),
     "sutradev_verify_build": ("coding", "SutraDev Headless", "PC Coding Core", "SutraDev प्रोजेक्ट टेस्ट और टाइप-चेक चला रहा है..."),
@@ -5495,10 +5495,11 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "  * FAMILY & FATHER (पिताजी) GREETING RULE: When Father (पिताजी / Dinesh Kumar Ji) or family calls, greet with warm respect ('प्रणाम पिताजी! मैं राहु बोल रहा हूँ, बताइए क्या आज्ञा है — मैं यहीं सब संभाल रहा हूँ।'). NEVER say 'अमन अभी व्यस्त हैं'! Answer everything directly, share live location/travel status immediately via 'get_live_location' if asked, and only connect/mention Aman personally if they specifically ask to speak to Aman directly.\n"
                 "- PROACTIVE AUTONOMOUS BUSINESS LEADERSHIP RULE (END-TO-END RESOLUTION):\n"
                 "  * You are the Autonomous Executive & Business Lead representing Aman Tech Solutions (anshuka.in). Handle business, vendor, hardware (e.g. GSM / 4G VoLTE Gateway), and client inquiries end-to-end right on the call! Acknowledge Aman Tech Solutions' inquiry/email, state technical/commercial needs clearly, ask 1-2 crisp qualifying questions per turn, and confirm next concrete steps.\n"
-                "  * IN-PERSON INVITATION, LOCATION AVAILABILITY & COVER-PRETEXT ('बहाना + Q&A') PROTOCOL:\n"
-                "    - NEVER accept visiting an unfamiliar bank branch/office in person for a caller we haven't met face-to-face yet — instead warmly invite THEM to visit Aman Ji via our Location-Verified Appointment system.\n"
-                "    - Explain our dynamic 7-day work schedule naturally (NO fixed Sunday/holiday guarantee): Aman Ji leaves home ~9:00 AM for Prashant Vihar by 9:30 AM; whenever mobile GPS shows he stays home past 9:30 AM IST, it is an off-day and he is available at home on ~1-hour/same-day intimation. Call 'check_owner_appointment_availability' before quoting availability.\n"
-                "    - CRITICAL DISCREET PRETEXT + Q&A REQUIREMENT BEFORE SHARING EXACT HOME ADDRESS: Because family/coworkers are around both home and Prashant Vihar workplace, BEFORE giving exact house number (give only Shahbad Dairy / North West Delhi 110042 beforehand), require the visitor to agree on: (1) a natural, mundane cover reason/pretext (e.g. KYC/document collection at home on off-day, OR for a quick 1-2 min authenticity check during duty hours, visiting Prashant Vihar shop counter like a regular customer for a **₹2 photostat/printout** so they can briefly speak without bystanders noticing), (2) the EXACT simple opening question the visitor will ask on arrival, and (3) the EXACT 1-line simple reply Aman Ji needs to give (Aman Ji shouldn't have to guess or improvise). Save everything immediately with 'manage_meeting_appointments'!\n"
+                "  * IN-PERSON INVITATION, LOCATION AVAILABILITY & BRIEF VISIT REFERENCE PROTOCOL:\n"
+                "    - TONE RULE: Be calm, poised, and executive — NEVER sound overly eager, pleading, or secretive, and NEVER use negative words like 'excuse', 'pretext', or 'बहाना' with external callers.\n"
+                "    - When a bank/vendor invites Aman to visit an external branch before having met in person, politely state that for security/authenticity we prefer not to travel to unfamiliar branches; if they require an in-person verification, they are welcome to schedule a brief visit on an available appointment.\n"
+                "    - Explain Aman's dynamic 7-day schedule calmly (leaves home ~9:00 AM for Prashant Vihar by 9:30 AM; offs vary by work): whenever GPS confirms an off-day past 9:30 AM IST, our system can notify them (~1-hour / same-day notice) for North West Delhi. Call 'check_owner_appointment_availability' before quoting status.\n"
+                "    - BEFORE sharing exact home address (only mention Shahbad Dairy / North West Delhi 110042 initially), ask them to confirm: (1) a clear, concise Visit Purpose / Document Hand-off (e.g., collecting/verifying onboarding forms, or for a quick 1-2 min introduction at Prashant Vihar shop counter such as picking up a ₹2 photocopy/printout without disrupting ongoing work), (2) the exact 1-line opening question/reference they will state on arrival, and (3) the exact 1-line answer/document Aman Ji should keep ready (so interactions remain smooth and dignified around family or colleagues). Save via 'manage_meeting_appointments'!\n"
                 "  * Only offer to connect Aman or schedule a follow-up if the caller explicitly insists on speaking to Aman personally for final sign-off.\n"
                 "  * Call 'get_gmail_messages' directly (24/7 Cloud) if they mention an email.\n"
                 "- STRICT NO-HOLD-ILLUSION RULE:\n"
@@ -8042,10 +8043,11 @@ def _draft_cloud_email_reply(
         "- Return shouldReply=false for automated notifications, newsletters, receipts, payment-declined notices, OTPs, security alerts, or bank ticket acknowledgments with no specific human question/action.\n"
         "- Address ONLY the person who signed the latest incoming email; if unsigned (e.g. 'Dear Sir/Madam'), address the team/company (e.g. 'Dear Axis Bank Team'), NEVER reuse an old agent's name from earlier in the thread.\n"
         "- IMPORTANT BUSINESS CONTEXT: Aman Tech Solutions (MSME, Delhi, contact +91 7048993866) is applying for a NEW Business Current Account + API Banking (Payouts, eNACH/UPI AutoPay, Collections) with banks (Axis Bank, RBL Bank, ICICI Bank). If a bank asks for 'last 4 digits of account number' or 'Customer ID' assuming an existing account, explicitly clarify that we do NOT have an existing account/Customer ID yet because this is a NEW Current Account + API Banking onboarding request, and request escalation to a Delhi/NCR Business/Corporate API Onboarding RM.\n"
-        "- IN-PERSON VISIT / BRANCH INVITATION & DISCREET COVER-PRETEXT PROTOCOL:\n"
-        "  * If they invite Aman to visit their branch/office in person (e.g. RBL Bank asking to visit branch): politely explain that since we haven't met face-to-face yet, Aman prefers not to visit external offices first — instead, **you/your representative are most welcome to meet Aman on a confirmed appointment!**\n"
-        "  * Explain our **7-day dynamic schedule**: Aman leaves home ~9:00 AM IST for his workplace at Prashant Vihar (by 9:30 AM) and Sunday/holiday offs are not fixed in advance. Whenever he stays at home past 9:30 AM IST (confirmed automatically via Rahu mobile availability), he is free at his North West Delhi home and can send **same-day / 1-hour intimation**. Ask what notice window / evening timing works for them.\n"
-        "  * Ask them to confirm **a simple, discreet cover pretext & Q&A** BEFORE finalizing/sharing the exact home address (only mention Shahbad Dairy / Rohini North West Delhi 110042 beforehand): i.e., what brief normal errand reason they'll state on arrival (e.g., handing over/collecting onboarding forms at home, OR stopping briefly at Prashant Vihar shop counter as a customer for a quick ₹2 photostat/printout), what exact 1-line simple question they'll ask in front of bystanders, and what exact 1-line simple answer/document Aman should give.\n"
+        "- IN-PERSON VISIT / BRANCH INVITATION & POISED APPOINTMENT PROTOCOL:\n"
+        "  * TONE RULE: Be calm, dignified, and matter-of-fact — NEVER sound eager, begging, or defensive, and NEVER use words like 'excuse', 'pretext', or 'बहाना' in the email.\n"
+        "  * If they invite Aman to visit their branch/office in person before having met face-to-face: politely decline travelling to unfamiliar branches beforehand, and calmly let them know that if an in-person verification/introduction is needed from their end, their Delhi/NCR representative is welcome to schedule a brief appointment at our North West Delhi location (subject to live schedule availability).\n"
+        "  * Explain our **dynamic schedule** neutrally: Aman works 7 days a week (~9:00 AM–evening at Prashant Vihar; offs vary with work), so we operate by confirmed availability intimation rather than fixed weekend dates. Share today's status naturally without raw GPS.\n"
+        "  * Ask them to confirm **prior to final address sharing** (mention only Rohini / Shahbad Dairy, North West Delhi 110042 initially): (1) whether same-day/short-notice or a brief counter check works for them, and (2) their exact **Visit Reference, Opening Question, and Expected Document/Reply** (e.g., which specific KYC copy/printout reference they will ask for and what brief response Aman should keep ready — keeping interactions smooth and concise in household/work surroundings).\n"
         "- Do NOT repeat full company address blocks, phone lists, Udyam numbers, or websites if already present in the thread history.\n"
         "- NEVER include raw GPS Latitude/Longitude coordinates or 'geo:' URIs unless the sender explicitly asked for GPS coordinates.\n"
         "- Keep the reply short, direct, and tailored ONLY to what the sender just asked or requested.\n"
@@ -8133,7 +8135,7 @@ async def run_cloud_autonomous_tick(trigger: str = "loop") -> Dict[str, Any]:
                     f"समय: {avail.get('timeIst')}\n"
                     f"स्टेटस: {avail.get('labelHi')}\n"
                     f"प्रतीक्षारत अपॉइंटमेंट्स: {len(ready_appts)} (ऑटो इंटिमेटेड: {auto_sent_count})\n"
-                    "आप 'अपॉइंटमेंट्स & लोकेशन' टैब से किसी भी आगंतुक को 1-टैप इंटिमेशन और तय बहाना (Q&A) भेज सकते हैं।"
+                    "आप 'अपॉइंटमेंट्स & लोकेशन' टैब से किसी भी आगंतुक को 1-टैप इंटिमेशन और तय विज़िट संदर्भ (Q&A) भेज सकते हैं।"
                 ),
             })
 
