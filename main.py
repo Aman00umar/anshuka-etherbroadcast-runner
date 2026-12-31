@@ -25,7 +25,9 @@ try:
 except Exception:
     pass
 import gc
+import io
 import json
+import array
 import time
 import base64
 import wave
@@ -1039,10 +1041,31 @@ def _collect_cloud_recordings(limit: int = 40) -> List[Dict[str, Any]]:
                     tracks.append(t_name)
                     playback_urls[t_name] = f"https://cloud.anshuka.in/api/telephony/recording/audio?sessionId={sid}&track={t_name}"
             if tracks:
+                c_num = str(meta.get("callerNumber") or "Unknown")
+                mem_entry = _lookup_learned_memory(c_num) or {}
+                crm_entry = _lookup_local_crm_contact(c_num) or {}
+                c_name = str(
+                    meta.get("callerName")
+                    or mem_entry.get("displayName")
+                    or crm_entry.get("displayName")
+                    or ""
+                ).strip()
+                c_desc = str(
+                    meta.get("callerDescription")
+                    or mem_entry.get("summary")
+                    or crm_entry.get("summary")
+                    or crm_entry.get("notes")
+                    or ""
+                ).strip()
                 by_sid[sid] = {
                     "id": sid,
                     "sessionId": sid,
-                    "callerNumber": meta.get("callerNumber") or "Unknown",
+                    "callerNumber": c_num,
+                    "callerName": c_name,
+                    "callerDescription": c_desc,
+                    "relationship": str(meta.get("relationship") or mem_entry.get("relationship") or crm_entry.get("relationship") or "").strip(),
+                    "direction": str(meta.get("direction") or "inbound"),
+                    "summary": str(meta.get("summary") or "").strip(),
                     "personaMode": meta.get("personaMode") or "cloud_runner",
                     "durationSeconds": int(meta.get("durationSeconds") or 0),
                     "hasAudio": True,
@@ -1057,10 +1080,17 @@ def _collect_cloud_recordings(limit: int = 40) -> List[Dict[str, Any]]:
         if sid and sid not in by_sid:
             tracks = rec.get("tracksAvailable") or ["combined"]
             pb = {t: f"https://cloud.anshuka.in/api/telephony/recording/audio?sessionId={sid}&track={t}" for t in tracks}
+            c_num = str(rec.get("callerNumber") or "Unknown")
+            mem_entry = _lookup_learned_memory(c_num) or {}
             by_sid[sid] = {
                 "id": sid,
                 "sessionId": sid,
-                "callerNumber": rec.get("callerNumber") or "Unknown",
+                "callerNumber": c_num,
+                "callerName": str(rec.get("callerName") or mem_entry.get("displayName") or "").strip(),
+                "callerDescription": str(rec.get("callerDescription") or mem_entry.get("summary") or "").strip(),
+                "relationship": str(rec.get("relationship") or mem_entry.get("relationship") or "").strip(),
+                "direction": str(rec.get("direction") or "inbound"),
+                "summary": str(rec.get("summary") or "").strip(),
                 "durationSeconds": 0,
                 "hasAudio": True,
                 "tracksAvailable": tracks,
@@ -1070,6 +1100,287 @@ def _collect_cloud_recordings(limit: int = 40) -> List[Dict[str, Any]]:
                 "source": "cloud_bridge",
             }
     return list(by_sid.values())[:limit]
+
+
+def _extract_active_wav_bytes(wav_path: Path, max_bytes: int = 5_000_000) -> tuple[int, Optional[bytes]]:
+    """Extracts non-silent segments from a WAV file into a compact in-memory WAV for Gemini analysis."""
+    if not wav_path.exists() or wav_path.stat().st_size <= 44:
+        return (0, None)
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            n_channels = wf.getnchannels() or 1
+            samp_width = wf.getsampwidth() or 2
+            rate = wf.getframerate() or 16000
+            if samp_width != 2 or n_channels != 1:
+                raw_bytes = wav_path.read_bytes()
+                return (max(1, len(raw_bytes) // max(1, rate * samp_width)), raw_bytes[:max_bytes])
+            frames_per_sec = max(1, rate)
+            active_chunks: List[bytes] = []
+            active_secs = 0
+            total_pcm = 0
+            max_pcm = max(32000, max_bytes - 44)
+            while True:
+                chunk = wf.readframes(frames_per_sec)
+                if not chunk:
+                    break
+                arr = array.array("h")
+                arr.frombytes(chunk[: len(chunk) & ~1])
+                if sys.byteorder != "little":
+                    arr.byteswap()
+                if not arr:
+                    continue
+                peak = max(abs(min(arr)), abs(max(arr)))
+                if peak > 220:
+                    active_secs += 1
+                    if total_pcm + len(chunk) <= max_pcm:
+                        active_chunks.append(chunk)
+                        total_pcm += len(chunk)
+            if active_secs == 0 or not active_chunks:
+                return (0, None)
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as out_wf:
+                out_wf.setnchannels(1)
+                out_wf.setsampwidth(2)
+                out_wf.setframerate(rate)
+                for c in active_chunks:
+                    out_wf.writeframes(c)
+            return (active_secs, buf.getvalue())
+    except Exception as err:
+        print(f"[PostCallAI] WAV scan warning ({wav_path}): {err}")
+        return (0, None)
+
+
+def _analyze_call_recording_sync(
+    caller_number: str,
+    caller_name_hint: str,
+    direction: str,
+    source_mode: str,
+    duration_seconds: int,
+    existing_transcripts: List[Dict[str, Any]],
+    rec_dir: Path,
+) -> Optional[Dict[str, Any]]:
+    api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+    if not api_key:
+        return None
+
+    mem_entry = _lookup_learned_memory(caller_number) or {}
+    crm_entry = _lookup_local_crm_contact(caller_number) or {}
+    known_context = {
+        "callerNumber": caller_number,
+        "knownName": caller_name_hint or mem_entry.get("displayName") or crm_entry.get("displayName") or "",
+        "knownRelationship": mem_entry.get("relationship") or crm_entry.get("relationship") or "",
+        "knownSummary": mem_entry.get("summary") or crm_entry.get("summary") or crm_entry.get("notes") or "",
+        "direction": direction,
+        "mode": source_mode,
+        "durationSeconds": duration_seconds,
+    }
+
+    prompt_text = f"""You are Rahu, Aman Kumar's executive telephony intelligence engine.
+Analyze this phone call ({direction}, {duration_seconds}s, mode={source_mode}) and return STRICT JSON:
+{{
+  "isIvrOrUnanswered": boolean (true ONLY if only automated telecom/IVR message or silence played and no real human conversation happened),
+  "callerName": string (person or company name explicitly learned from conversation, or "" if unknown/not mentioned — NEVER invent names or output generic words like Unknown/Caller),
+  "relationship": string (short Hindi/English role e.g. "क्लाइंट", "बैंक / फाइनेंस", "वेंडर", "परिवार", "ऑफिस / सर", or ""),
+  "category": string (one of CLIENT, VENDOR, BANK, FAMILY, EMPLOYER_VIP, PERSONAL, SYSTEM),
+  "callSummaryHi": string (clear 1-3 sentence Hindi description of what was actually discussed, key decisions, amounts, dates, or IVR outcome),
+  "callerDescriptionHi": string (concise 1-line Hindi description of who this caller is & their ongoing context for Aman's contact book),
+  "pendingFollowup": string (concrete next action / callback item in Hindi, or ""),
+  "transcript": [{{"speaker": "Caller" | "Owner" | "AI" | "IVR", "text": "..."}}]
+}}
+Existing known context: {json.dumps(known_context, ensure_ascii=False)}
+Write natural, crisp Devanagari Hindi for callSummaryHi and callerDescriptionHi."""
+
+    parts: List[Dict[str, Any]] = []
+    if existing_transcripts and len(existing_transcripts) > 0:
+        tx_lines = "\n".join(
+            f"{t.get('speaker', 'Speaker')}: {t.get('text', '')}"
+            for t in existing_transcripts[-40:]
+            if isinstance(t, dict) and str(t.get("text") or "").strip()
+        )
+        parts.append({"text": f"{prompt_text}\n\nCall Transcript:\n{tx_lines}"})
+    else:
+        chosen_wav: Optional[Path] = None
+        for fname in ("combined.wav", "call_line.wav", "client.wav", "user.wav"):
+            cand = rec_dir / fname
+            if cand.exists() and cand.stat().st_size > 44:
+                chosen_wav = cand
+                break
+        if chosen_wav is None:
+            return None
+        active_secs, wav_bytes = _extract_active_wav_bytes(chosen_wav)
+        if active_secs <= 1 or not wav_bytes:
+            return {
+                "isIvrOrUnanswered": True,
+                "callerName": "",
+                "relationship": "",
+                "category": "SYSTEM",
+                "callSummaryHi": "कॉल में कोई वास्तविक बातचीत रिकॉर्ड नहीं हुई (केवल रिंग या मौन)।",
+                "callerDescriptionHi": "",
+                "pendingFollowup": "",
+                "transcript": [],
+            }
+        parts.append({"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(wav_bytes).decode("ascii")}})
+        parts.append({"text": prompt_text})
+
+    try:
+        resp = requests.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={api_key}",
+            json={
+                "contents": [{"parts": parts}],
+                "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
+            },
+            timeout=35,
+        )
+        if not resp.ok:
+            print(f"[PostCallAI] Gemini HTTP {resp.status_code}: {resp.text[:250]}")
+            return None
+        raw_txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+        if raw_txt.startswith("```json"):
+            raw_txt = raw_txt[7:-3].strip()
+        elif raw_txt.startswith("```"):
+            raw_txt = raw_txt[3:-3].strip()
+        parsed = json.loads(raw_txt)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception as err:
+        print(f"[PostCallAI] Analysis error: {err}")
+        return None
+
+
+async def _run_post_call_intelligence(
+    session_id: str,
+    caller_number: str,
+    caller_name_hint: str,
+    direction: str,
+    source_mode: str,
+    duration_seconds: int,
+    existing_transcripts: List[Dict[str, Any]],
+    rec_dir: Path,
+) -> None:
+    try:
+        res = await asyncio.to_thread(
+            _analyze_call_recording_sync,
+            caller_number,
+            caller_name_hint,
+            direction,
+            source_mode,
+            duration_seconds,
+            existing_transcripts,
+            rec_dir,
+        )
+        if not res:
+            return
+
+        is_ivr = bool(res.get("isIvrOrUnanswered"))
+        learned_name = str(res.get("callerName") or "").strip()
+        if _is_generic_caller_label(learned_name):
+            learned_name = ""
+        resolved_name = learned_name or (caller_name_hint if not _is_generic_caller_label(caller_name_hint) else "")
+        rel = str(res.get("relationship") or "").strip()
+        cat = str(res.get("category") or "").strip()
+        call_summary = str(res.get("callSummaryHi") or "").strip()
+        caller_desc = str(res.get("callerDescriptionHi") or "").strip()
+        followup = str(res.get("pendingFollowup") or "").strip()
+        final_transcripts = (
+            existing_transcripts
+            if existing_transcripts
+            else [
+                {"speaker": str(t.get("speaker") or "Caller"), "text": str(t.get("text") or "").strip()}
+                for t in (res.get("transcript") or [])
+                if isinstance(t, dict) and str(t.get("text") or "").strip()
+            ]
+        )
+
+        # 1. Persist back into metadata.json
+        meta_path = rec_dir / "metadata.json"
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if resolved_name:
+                    meta["callerName"] = resolved_name
+                if rel:
+                    meta["relationship"] = rel
+                if call_summary:
+                    meta["summary"] = call_summary
+                if caller_desc:
+                    meta["callerDescription"] = caller_desc
+                if followup:
+                    meta["pendingFollowup"] = followup
+                meta["direction"] = direction
+                meta["isIvrOrUnanswered"] = is_ivr
+                if final_transcripts:
+                    meta["transcripts"] = final_transcripts
+                meta["analyzedAt"] = datetime.now(timezone.utc).isoformat()
+                meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
+
+        # 2. Update bridge_manager logs & recordings
+        bridge_manager.update_call_intelligence(
+            session_id=session_id,
+            caller_number=caller_number,
+            caller_name=resolved_name,
+            caller_description=caller_desc or call_summary,
+            relationship=rel,
+            summary=call_summary,
+            transcript=final_transcripts,
+            direction=direction,
+        )
+
+        # 3. Update learned caller memory & CRM for real conversations
+        last10 = _normalize_last10(caller_number)
+        if last10 and len(last10) >= 7 and not is_ivr and (call_summary or caller_desc or resolved_name):
+            await asyncio.to_thread(
+                _save_learned_memory_entry,
+                caller_number=caller_number,
+                caller_name=resolved_name,
+                relationship=rel,
+                category=cat or "CLIENT",
+                summary=caller_desc or call_summary,
+                fact_key="last_call_summary" if call_summary else "",
+                fact_value=call_summary,
+                pending_followup=followup,
+            )
+            try:
+                asyncio.create_task(asyncio.to_thread(
+                    execute_pc_bridge_tool,
+                    "rememberCallerMemory",
+                    {
+                        "callerNumber": caller_number,
+                        **({"callerName": resolved_name} if resolved_name else {}),
+                        **({"relationshipToAman": rel} if rel else {}),
+                        **({"trustTier": cat} if cat else {}),
+                        "summary": caller_desc or call_summary,
+                        **({"pendingFollowUp": followup} if followup else {}),
+                    },
+                    5.0,
+                ))
+            except Exception:
+                pass
+
+        # 4. Push real-time intelligence update back to Rahu Mobile App
+        tx_preview = "\n".join(
+            f"{t.get('speaker', 'Caller')}: {str(t.get('text') or '')[:120]}"
+            for t in final_transcripts[-5:]
+        )
+        await bridge_manager.broadcast_mobile_event({
+            "type": "call_summary_update",
+            "recordingSessionId": session_id,
+            "callerNumber": caller_number,
+            "callerName": resolved_name,
+            "direction": direction,
+            "durationSeconds": duration_seconds,
+            "summary": call_summary,
+            "callerDescription": caller_desc,
+            "relationship": rel,
+            "category": cat,
+            "pendingFollowup": followup,
+            "transcriptPreview": tx_preview,
+            "playbackUrl": f"https://cloud.anshuka.in/api/telephony/recording/audio?sessionId={session_id}&track=combined",
+            "timestamp": int(time.time() * 1000),
+        })
+        print(f"[PostCallAI] ✅ Summarized {session_id} ({caller_number} -> name='{resolved_name}', ivr={is_ivr})")
+    except Exception as err:
+        print(f"[PostCallAI] Pipeline error for {session_id}: {err}")
 
 
 @app.post("/api/live/recording")
@@ -1107,6 +1418,8 @@ async def upload_live_recording(request: Request):
     meta = {
         "sessionId": sid,
         "callerNumber": body.get("callerNumber") or body.get("customerId") or "Unknown",
+        "callerName": body.get("callerName") or "",
+        "direction": body.get("direction") or "inbound",
         "personaMode": body.get("sourceMode") or "device_upload",
         "durationSeconds": int(body.get("durationSeconds") or 0),
         "tracksAvailable": tracks_available,
@@ -1121,6 +1434,18 @@ async def upload_live_recording(request: Request):
         caller_number=str(meta["callerNumber"]),
         tracks_available=tracks_available or ["combined"],
         playback_urls=playback_urls,
+    )
+    asyncio.create_task(
+        _run_post_call_intelligence(
+            session_id=sid,
+            caller_number=str(meta["callerNumber"]),
+            caller_name_hint=str(meta["callerName"]),
+            direction=str(meta["direction"]),
+            source_mode=str(meta["personaMode"]),
+            duration_seconds=int(meta["durationSeconds"]),
+            existing_transcripts=list(meta["transcripts"] or []),
+            rec_dir=base_dir,
+        )
     )
     return {
         "success": True,
@@ -1222,6 +1547,18 @@ async def get_mobile_attended_calls(limit: int = 30):
         pass
     rec_res = await list_telephony_recordings(limit=limit)
     recs = rec_res.get("recordings") or []
+    # Enrich attendedCalls with learned caller name & description
+    for item in logs:
+        if isinstance(item, dict):
+            c_num = str(item.get("caller") or "")
+            mem_entry = _lookup_learned_memory(c_num) or {}
+            crm_entry = _lookup_local_crm_contact(c_num) or {}
+            if not item.get("callerName"):
+                item["callerName"] = str(mem_entry.get("displayName") or crm_entry.get("displayName") or "").strip()
+            if not item.get("callerDescription"):
+                item["callerDescription"] = str(mem_entry.get("summary") or crm_entry.get("summary") or crm_entry.get("notes") or "").strip()
+            if not item.get("relationship"):
+                item["relationship"] = str(mem_entry.get("relationship") or crm_entry.get("relationship") or "").strip()
     return {
         "success": True,
         "count": len(logs),
@@ -7181,6 +7518,8 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                     )
                 if is_in_call or (session_recorder.transcripts and len(session_recorder.transcripts) > 0):
                     transcript_turns = list(session_recorder.transcripts or [])
+                    sid_final = str((rec_meta or {}).get("sessionId") or recording_session_id)
+                    dur_final = int((rec_meta or {}).get("durationSeconds") or 0)
                     detected_post_name = voiceprint_matched_name or _extract_name_from_transcript_turns(transcript_turns)
                     if detected_post_name or caller_number:
                         _save_learned_memory_entry(
@@ -7190,6 +7529,20 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                 f"{t.get('speaker')}: {str(t.get('text') or '')[:80]}"
                                 for t in transcript_turns[-3:]
                             ),
+                        )
+                    if transcript_turns:
+                        rec_dir_final = Path(os.environ.get("RAHU_CALL_RECORDINGS_DIR", "/tmp/rahu_call_recordings")) / sid_final
+                        asyncio.create_task(
+                            _run_post_call_intelligence(
+                                session_id=sid_final,
+                                caller_number=caller_number or "",
+                                caller_name_hint=detected_post_name or "",
+                                direction="inbound" if persona_mode == "in_call_attendant" else "outbound_or_copilot",
+                                source_mode=persona_mode,
+                                duration_seconds=dur_final,
+                                existing_transcripts=transcript_turns,
+                                rec_dir=rec_dir_final,
+                            )
                         )
                     pcm_post_b64 = base64.b64encode(bytes(caller_pcm_buffer)).decode("ascii") if len(caller_pcm_buffer) >= 12000 else ""
                     if audit_events:

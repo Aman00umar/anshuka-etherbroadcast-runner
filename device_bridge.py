@@ -1138,6 +1138,53 @@ class CloudDeviceBridgeManager:
                 snippets.append(f"{who}: {str(t.get('text')).strip()[:70]}")
         return " | ".join(snippets) if snippets else f"कॉलर {caller} • अवधि {duration_sec}s"
 
+    def update_call_intelligence(
+        self,
+        session_id: str,
+        caller_number: str = "",
+        caller_name: str = "",
+        caller_description: str = "",
+        relationship: str = "",
+        summary: str = "",
+        transcript: Optional[List[Dict[str, Any]]] = None,
+        direction: str = "",
+    ) -> None:
+        rec_sid = str(session_id or "").strip()
+        if not rec_sid:
+            return
+        for rec in self.recent_server_recordings:
+            if rec.get("sessionId") == rec_sid:
+                if caller_name:
+                    rec["callerName"] = caller_name
+                if caller_description:
+                    rec["callerDescription"] = caller_description
+                if relationship:
+                    rec["relationship"] = relationship
+                if summary:
+                    rec["summary"] = summary
+                if direction:
+                    rec["direction"] = direction
+                break
+
+        matched = next((c for c in self.recent_call_logs if c.get("recordingSessionId") == rec_sid), None)
+        if matched:
+            if caller_number and str(caller_number).lower() != "unknown" and matched.get("caller") in (None, "", "Unknown", "अज्ञात कॉलर"):
+                matched["caller"] = caller_number
+            if caller_name:
+                matched["callerName"] = caller_name
+            if caller_description:
+                matched["callerDescription"] = caller_description
+            if relationship:
+                matched["relationship"] = relationship
+            if summary:
+                matched["summary"] = summary
+            if direction:
+                matched["direction"] = direction
+            if transcript:
+                matched["transcript"] = transcript
+                matched["turnsCount"] = len(transcript)
+            self._persist_call_record(matched, prepend=False)
+
     def _persist_call_record(self, record: Dict[str, Any], prepend: bool = True) -> None:
         dev_id = str(record.get("deviceId") or "")
         dev_state = self.device_states.get(dev_id) or {}
@@ -1936,7 +1983,12 @@ async def mobile_ingest_event(request: Request):
     bridge_manager.truth_events.insert(0, item)
     del bridge_manager.truth_events[MAX_TRUTH_EVENTS:]
     bridge_manager._save_persisted_state()
-    delivered = await bridge_manager.broadcast_mobile_event(item)
+    # Prevent echoing raw phone status-bar notifications or local call logs back onto the phone UI
+    raw_source = str(raw.get("source") or "").strip().lower()
+    if raw_source in ("notification", "call_notification", "recorded_call", "ai_attended_call", "missed_call"):
+        delivered = 0
+    else:
+        delivered = await bridge_manager.broadcast_mobile_event(item)
     return {
         "success": True,
         "eventId": item["id"],
