@@ -1246,7 +1246,14 @@ class CloudDeviceBridgeManager:
                 fallback_dur = max(0, round((now_ms - int(act.get("startedAt", now_ms))) / 1000)) if act else 0
                 duration_sec = int(msg["durationSeconds"]) if isinstance(msg.get("durationSeconds"), (int, float)) else fallback_dur
                 connected_flag = bool(msg["connected"]) if isinstance(msg.get("connected"), bool) else (duration_sec > 0)
-                direction_val = str(msg.get("direction") or act.get("direction") or "inbound")
+                caller_10 = self._last10(caller_val)
+                in_recent_outbound = bool(
+                    caller_10 and any(
+                        x.get("phoneNormalized") == caller_10 and abs(now_ms - int(x.get("startedAtMs") or 0)) <= 5 * 60 * 1000
+                        for x in self.outbound_call_ledger[:15]
+                    )
+                )
+                direction_val = str(msg.get("direction") or act.get("direction") or ("outbound" if in_recent_outbound else "inbound"))
                 reason_val = str(msg.get("reason") or ("completed" if connected_flag else "unanswered")).strip()
                 record = {
                     "id": f"call_{now_ms}",
@@ -1287,9 +1294,20 @@ class CloudDeviceBridgeManager:
                 for track_name in ("ai", "user", "client", "call_line"):
                     audio_tracks[f"remote_{track_name}"] = f"https://anshuka.in/api/live/recording/audio?sessionId={rec_sid}&track={track_name}"
 
+            msg_caller_10 = self._last10(str(msg.get("callerNumber") or ""))
             matched = (
-                next((c for c in self.recent_call_logs if c.get("deviceId") == device_id and not c.get("recordingSessionId")), None)
-                or (next((c for c in self.recent_call_logs if c.get("recordingSessionId") == rec_sid), None) if rec_sid else None)
+                (next((c for c in self.recent_call_logs if c.get("recordingSessionId") == rec_sid), None) if rec_sid else None)
+                or (
+                    next(
+                        (
+                            c for c in self.recent_call_logs
+                            if c.get("deviceId") == device_id
+                            and not c.get("recordingSessionId")
+                            and (not msg_caller_10 or self._last10(str(c.get("caller") or "")) == msg_caller_10)
+                        ),
+                        None,
+                    )
+                )
             )
             if matched:
                 matched["recordingSessionId"] = rec_sid
@@ -1298,7 +1316,7 @@ class CloudDeviceBridgeManager:
                     matched["tracksSummary"] = tracks_summary
                 if msg.get("callerNumber") and str(msg.get("callerNumber")).lower() != "unknown" and matched.get("caller") in (None, "", "Unknown"):
                     matched["caller"] = str(msg.get("callerNumber"))
-                if msg.get("direction"):
+                if msg.get("direction") and matched.get("direction") != "outbound":
                     matched["direction"] = str(msg.get("direction"))
                 self._persist_call_record(matched, prepend=False)
                 self.update_outbound_outcome(
@@ -1479,10 +1497,13 @@ class CloudDeviceBridgeManager:
         if not record.get("recordingSessionId"):
             c_digits = "".join(ch for ch in str(record.get("caller") or "") if ch.isdigit())[-10:]
             now_ms = int(time.time() * 1000)
+            claimed_sids = {c.get("recordingSessionId") for c in self.recent_call_logs if c.get("recordingSessionId")}
             for r in self.recent_server_recordings:
+                if r.get("sessionId") in claimed_sids:
+                    continue
                 if now_ms - int(r.get("createdAtMs") or 0) > 180_000:
                     continue
-                if c_digits and r.get("phoneSuffix") and c_digits != r.get("phoneSuffix"):
+                if not c_digits or not r.get("phoneSuffix") or c_digits != r.get("phoneSuffix"):
                     continue
                 record["recordingSessionId"] = r["sessionId"]
                 record["audioTracks"] = r["audioTracks"]

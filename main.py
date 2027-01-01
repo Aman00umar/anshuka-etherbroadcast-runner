@@ -3843,16 +3843,30 @@ def resolve_in_call_caller_context(caller_number: str, persona_mode: str = "in_c
                 lines.append(f"  * {item}")
         if working_memory_block:
             lines.append(working_memory_block[:1600])
-        elif recent_calls:
-            lines.append("- Recent Prior Call Snippets With This Number:")
-            for idx, rc in enumerate(recent_calls[:2], 1):
+        if recent_calls:
+            recent_block_lines: List[str] = []
+            now_utc = datetime.now(timezone.utc)
+            for idx, rc in enumerate(recent_calls[:3], 1):
                 snippet = " / ".join(
-                    f"{t.get('speaker', '?')}: {str(t.get('text', '')).strip()[:80]}"
-                    for t in (rc.get("transcript") or [])[-3:]
-                    if isinstance(t, dict)
+                    f"{t.get('speaker', '?')}: {str(t.get('text', '')).strip()[:90]}"
+                    for t in (rc.get("transcript") or [])[-4:]
+                    if isinstance(t, dict) and str(t.get("text") or "").strip()
                 )
+                ts_raw = str(rc.get("timestamp") or "").strip()
+                is_just_now = False
+                if ts_raw:
+                    try:
+                        ts_dt = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+                        if (now_utc - ts_dt).total_seconds() <= 20 * 60:
+                            is_just_now = True
+                    except Exception:
+                        pass
                 if snippet:
-                    lines.append(f"  {idx}. [{rc.get('timestamp', '')}] {snippet}")
+                    tag = " [JUST MINUTES AGO — DO NOT RE-ASK SAME RESOLVED QUESTION!]" if is_just_now else ""
+                    recent_block_lines.append(f"  {idx}. [{ts_raw}]{tag} {snippet}")
+            if recent_block_lines:
+                lines.append("- Recent Prior Calls With This Number:")
+                lines.extend(recent_block_lines)
     else:
         lines.append(f"[CALLER IDENTITY & CONTEXT FOR {clean_caller}]")
         lines.append("- Status: Unrecognized / new caller not yet saved in CRM, Android Contacts, or Google Contacts.")
@@ -4577,6 +4591,7 @@ _LIVE_TOOL_META = {
     "cancel_recall": ("telephony", "Calls & SMS", "Scheduler", "कॉल शेड्यूल रद्द कर रहा है..."),
     "transfer_to_master": ("telephony", "Calls & SMS", "Call Control", "कॉल अमन जी को हैंडओवर कर रहा है..."),
     "resume_ai": ("telephony", "Calls & SMS", "Call Control", "AI वॉइस कंट्रोल वापस ले रहा है..."),
+    "dial_outbound_call": ("telephony", "SIM Dialer", "Rooted SIM", "रूटेड SIM से आउटबाउंड कॉल डायल कर रहा है..."),
     "merge_conference_call": ("telephony", "Calls & SMS", "Conference", "कॉन्फ़्रेंस कॉल मर्ज कर रहा है..."),
     "switch_voice": ("system", "Voice Persona", "Live Audio", "आवाज़ स्विच कर रहा है..."),
     "end_call": ("telephony", "Calls & SMS", "Call Control", "कॉल समाप्त कर रहा है..."),
@@ -4922,13 +4937,46 @@ class _AdaptiveCrowdAudioFilter:
         }
 
 
+_FOREIGN_NOISE_TOKENS = {
+    "un", "uh", "um", "la", "ha", "hm", "hmm", "que", "¿qué", "qué", "tal", "¿qué tal",
+    "que tal", "hola", "por", "sí", "si", "bà", "ba", "gracias", "buenos", "buenas",
+    "de", "en", "el", "avem", "好", "ok", "no", "yes", "count", "con",
+}
+
+
+def _is_foreign_stt_hallucination(text: str) -> bool:
+    """Detects Spanish/French/Portuguese/East-Asian STT hallucinations produced from phone line static."""
+    raw = str(text or "").strip()
+    if not raw:
+        return True
+    if any(ch in raw for ch in ("¿", "¡")):
+        return True
+    clean = re.sub(r"[\s.,!?;:\"'`~।？]+", " ", raw).strip().lower()
+    if not clean:
+        return True
+    # Single/two-word Romance/CJK noise tokens that never appear as standalone Hindi/English speech
+    romance_noise = {
+        "hola", "por", "sí", "si", "bà", "ba", "que", "tal", "que tal", "gracias",
+        "avem", "buenos", "buenas", "merci", "bonjour", "obrigado", "ciao", "好",
+    }
+    if clean in romance_noise:
+        return True
+    words = clean.split()
+    if len(words) <= 2 and all(w in romance_noise for w in words):
+        return True
+    # Accented Latin short utterance (e.g. "Sí", "bà", "Qué tal") without Devanagari
+    if re.search(r"[áéíóúñàèìòùç]", clean) and not re.search(r"[\u0900-\u097F]", clean) and len(clean) <= 18:
+        return True
+    return False
+
+
 def _is_meaningful_speech_fragment(text: str, crowd_level: str) -> bool:
+    if _is_foreign_stt_hallucination(text):
+        return False
     clean = re.sub(r"[\s.,!?;:\"'`~।？]+", " ", str(text or "")).strip()
     if not clean:
         return False
-    # Filter common 1-word STT noise hallucinations in crowded markets
-    noise_tokens = {"un", "uh", "um", "la", "ha", "hm", "hmm", "que", "¿qué", "好", "ok", "no", "yes", "count"}
-    if clean.lower() in noise_tokens and crowd_level != "quiet":
+    if clean.lower() in _FOREIGN_NOISE_TOKENS and crowd_level != "quiet":
         return False
     if crowd_level == "heavy_crowd" and len(clean) < 5:
         return False
@@ -5337,7 +5385,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
         "- Name Pronunciation Rule: Your name is strictly 'राहु' (Rahu, rhyming with Bahu - R-A-H-U). NEVER pronounce or say your name as 'राहुल' (Rahul). Always say 'राहु' with crystal clarity.\n"
         "- Multilingual Polyglot Capabilities & Language Safety:\n"
         "  * Primary Languages: Hindi and English (with natural conversational Hinglish). Maintain Hindi and English as your primary foundation.\n"
-        "  * STRICT ANTI-HALLUCINATION LANGUAGE LOCK: NEVER switch to Japanese, Chinese, or any foreign language based on short background noises, telephone line static, breathing, or short syllables like 'hai', 'haan', 'hello'. You must strictly speak Hindi or English unless the caller is clearly and coherently speaking in that other language with complete sentences.\n"
+        "  * STRICT ANTI-HALLUCINATION LANGUAGE LOCK: NEVER switch to Spanish, Portuguese, French, Italian, Japanese, Chinese, or Korean based on phone line static, breathing, or STT artifacts. Completely IGNORE short foreign STT noise hallucinations like 'Hola', 'por', 'Sí', 'bà', '¿Qué tal?', 'Avem', or '好' — NEVER translate, answer, or greet back in Spanish/French! Speak ONLY Hindi/Hinglish or English.\n"
         "- Tone & Articulation: Speak fluently with natural tone, crisp articulation, confident poise, and serenity.\n"
         "- Instant Real-Time Turn Taking & Continuous Listening (StageRelay Mode): Start speaking IMMEDIATELY with zero pause or thinking delay when the caller finishes or greets ('हेलो', 'hello', 'जी'). "
         "Keep turns punchy and natural (1-2 short sentences). "
@@ -5366,11 +5414,11 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
         "  3. When Master Aman finishes speaking to the caller and tells you to resume (e.g. 'अब आप इनसे बात कर सकते हो', 'राहु अब आप संभालो', 'आप बात कीजिए', 'राहु बोलो', 'Rahu resume'):\n"
         "     - Immediately call the 'resume_ai' tool.\n"
         "     - Resume seamlessly with the caller in their language: 'जी, मैं वापस लाइन पर हूँ, बताइए...' or 'Yes, I am back on the line, please go ahead...'\n"
-        "  4. 3-Way Conference Merging & Number Verification Directives:\n"
+        "  4. Outbound Calls, 3-Way Conference Merging & Number Verification Directives:\n"
+        "     - When Master Aman asks you to call someone (e.g. 'विक्रम सरकार को कॉल करो', 'अनमोल जी को फोन लगाओ', 'call X') while you are in the Rahu app or no active external call is running, IMMEDIATELY call 'dial_outbound_call' (NEVER pretend to merge or keep Aman waiting!).\n"
+        "     - Check the tool output of 'dial_outbound_call': if a recent call happened minutes ago or if the phone bridge is offline/failed, report the exact truth immediately in Hindi instead of saying 'कृपया बने रहें'.\n"
         "     - When Master Aman asks to merge a call or start a conference without specifying who to add, ask first: 'जी अमन जी, आप किस नंबर या व्यक्ति को कॉन्फ्रेंस में जोड़ना चाहते हैं?'\n"
-        "     - When Master Aman gives a number and asks you to call or verify it (e.g. check if it's active or who is speaking):\n"
-        "       Politely explain: 'जी अमन जी, अभी हम दोनों इस फ़ोन लाइन पर जुड़े हैं। यदि आप चाहें तो मैं इस कॉल के बाद उस नंबर पर डायल करके जाँच करूँ, या फिर इसी कॉल में उन्हें कॉन्फ्रेंस पर जोड़ लूँ? जैसा आपका आदेश हो।'\n"
-        "     - Call the 'merge_conference_call' tool ONLY when Master Aman explicitly instructs you to conference/merge them into this active call now.\n"
+        "     - Call the 'merge_conference_call' tool ONLY when an active cellular call is already running and Master Aman explicitly instructs you to conference/merge another person into this active call now.\n"
         "  5. Web Search Tool:\n"
         "     - Whenever a caller or Master Aman asks for real-time external info, websites, or details not in memory, call the 'web_search' tool to retrieve live factual data.\n"
     )
@@ -5465,7 +5513,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 f"ACTIVE LIVE PHONE CALL MODE ({persona_mode}) | CALLER: {caller_label}\n"
                 "You are Rahu (राहु — pronounced 'Rahu' rhyming with Bahu, NEVER 'Rahul'), Master Aman Kumar's sovereign AI phone attendant.\n"
                 "- You are currently talking directly on a live phone call (NOT an owner idle briefing). NEVER say 'नमस्ते अमन जी! राहु ऑटोनॉमस वॉयस कोर...' unless Master Aman himself speaks to you!\n"
-                "- Strict Language Rule: Match the caller's spoken language cleanly — if the caller speaks English, respond in clear polite English; if Hindi/Hinglish, respond in polite Hindi/Hinglish. Do NOT hallucinate Japanese/Chinese/Korean words from phone line noise.\n"
+                "- Strict Language Rule: Match the caller's spoken language cleanly — if the caller speaks English, respond in clear polite English; if Hindi/Hinglish, respond in polite Hindi/Hinglish. NEVER acknowledge or reply to Spanish/French/Portuguese/East-Asian STT line-noise artifacts ('Hola', 'por', 'Sí', 'bà', '¿Qué tal?', 'Avem', '好') — treat them as silence/line static.\n"
                 "- Keep turns brief, natural, respectful (1-3 spoken sentences).\n"
                 "- If [OWNER WHISPER DIRECTIVE] arrives, obey it silently with the caller without exposing the whisper.\n"
                 "- OPEN REAL-TIME LOCATION & TRAVEL TRACKING (NO RESTRICTIONS):\n"
@@ -5514,9 +5562,12 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 "- STRICT NO-HOLD-ILLUSION RULE:\n"
                 "  * NEVER say 'I will pass this to Aman right away', 'कृपया लाइन पर बने रहें', or 'मैं अभी बात करवा रहा हूँ' unless 'transfer_to_master' or 'merge_conference_call' was actually executed.\n"
                 "- SILENCE RECOVERY & CLEAN CALL TERMINATION ('end_call'):\n"
-                "  * Never let the call sit in dead silence. If the caller pauses without replying after you finish, politely ask once if there is anything else you can handle right now.\n"
-                "  * DO NOT disconnect on a simple acknowledgement like 'ठीक है', 'okay', 'अच्छा', or 'जी'! Only ask politely if they need anything else, and wait for their reply.\n"
-                "  * Invoke 'end_call' ONLY when the caller explicitly asks to cut/hang up/disconnect ('कॉल काट दो', 'फोन रखो', 'disconnect') OR gives a clear final farewell ('नमस्ते', 'बाय', 'रखिए', 'कुछ नहीं चाहिए, धन्यवाद'). NEVER invoke 'end_call' on short unclear fragments, foreign-language STT noise, or mid-conversation pauses.\n"
+                "  * OUTBOUND / TASK-COMPLETE CLOSING RULE: When Rahu initiated this call (or is following up on a specific task like asking the ISP/vendor for router/PPPoE credentials) and the recipient either provides the info OR defers it ('कल मॉर्निंग में मिल पाएगा', 'बाद में बताता हूँ') OR says 'ठीक है सर, थैंक यू' / 'No' / 'नहीं':\n"
+                "    - NEVER enter a support-desk loop asking 'क्या आपकी कोई और सहायता कर सकता हूँ?' or 'क्या आपको किसी और विषय पर जानकारी चाहिए?'!\n"
+                "    - Confirm the agreed next step once (e.g. 'ठीक है विक्रम जी, कल सुबह 10:30 बजे बात करते हैं — क्या आप WhatsApp पर भेज देंगे या हम कॉल करें?'), call 'schedule_recall' if a follow-up time was agreed, say a crisp farewell ('धन्यवाद, नमस्ते!'), and IMMEDIATELY invoke 'end_call(reason=...)'.\n"
+                "  * Even on inbound calls, if the caller says 'ठीक है, धन्यवाद / No / नहीं / जी बस इतना ही' after you asked if anything else is needed, say 'धन्यवाद, नमस्ते!' and IMMEDIATELY invoke 'end_call' — NEVER ask again.\n"
+                "  * Never repeat a question that was JUST answered or deferred in a call minutes ago (check [IMMEDIATE PRIOR CALL] / [RECENT PRIOR CALLS] in context!).\n"
+                "  * Invoke 'end_call' when the caller explicitly asks to disconnect ('कॉल काट दो', 'फोन रखो', 'disconnect'), when a carrier/IVR message says unreachable/ringing ('please try later', 'not answering'), or after a completed/deferred outbound inquiry farewell. NEVER invoke 'end_call' mid-conversation on unclear noise.\n"
             )
             if caller_ctx_block:
                 in_call_header += f"\n{caller_ctx_block}\n"
@@ -5640,23 +5691,49 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                 }
             ),
             types.FunctionDeclaration(
-                name="merge_conference_call",
-                description="Call this function when Master Aman Kumar instructs you to add someone to the call, merge a call, or start a 3-way conference (e.g. 'वाई-फाई वेंडर को कॉल में मर्ज करो', 'अनमोल जी को लाइन पर लो', 'merge ISP provider', 'conference call karo', 'इनको भी कॉल पर जोड़ो').",
+                name="dial_outbound_call",
+                description="Immediately dials a real standalone cellular phone call via Aman's rooted SIM card to any contact or phone number (e.g. 'विक्रम सरकार को कॉल करो', 'अनमोल जी को फोन लगाओ'). Checks recent-call cooldown first so the same person is not blindly re-dialed minutes after finishing a call.",
                 behavior="NON_BLOCKING",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
                         "phone_number": {
                             "type": "STRING",
-                            "description": "Phone number to dial and merge into conference (default: '9311190888' for ISP vendor Anmol ji)"
+                            "description": "Target phone number (optional if contact_name can be resolved from contacts/CRM)"
                         },
                         "contact_name": {
                             "type": "STRING",
-                            "description": "Name of the person being added (e.g. 'अनमोल जी / ISP वेंडर')"
+                            "description": "Contact name to dial (e.g. 'Vikram Sarkar', 'Anmol ji')"
                         },
                         "goal": {
                             "type": "STRING",
-                            "description": "Objective of adding them (e.g. 'वाई-फाई पासवर्ड और ब्रॉडबैंड क्रेडेंशियल मांगना')"
+                            "description": "Clear Hindi instruction/objective for Rahu to handle on the call"
+                        },
+                        "force": {
+                            "type": "BOOLEAN",
+                            "description": "Set true ONLY if Master Aman explicitly asks to call again despite a very recent call in the last 10 minutes"
+                        }
+                    }
+                }
+            ),
+            types.FunctionDeclaration(
+                name="merge_conference_call",
+                description="Call this function ONLY when an active cellular call is already running and Master Aman Kumar instructs you to add someone to the call, merge a call, or start a 3-way conference (e.g. 'वाई-फाई वेंडर को कॉल में मर्ज करो', 'विक्रम सरकार को कॉन्फ्रेंस में जोड़ो').",
+                behavior="NON_BLOCKING",
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "phone_number": {
+                            "type": "STRING",
+                            "description": "Phone number to dial and merge into conference (default: '9311190888' for ISP vendor Vikram Sarkar / Anmol ji)"
+                        },
+                        "contact_name": {
+                            "type": "STRING",
+                            "description": "Name of the person being added (e.g. 'विक्रम सरकार / ISP वेंडर')"
+                        },
+                        "goal": {
+                            "type": "STRING",
+                            "description": "Objective of adding them (e.g. 'राउटर एडमिन लॉगिन, पासवर्ड और PPPoE क्रेडेंशियल मांगना')"
                         }
                     },
                     "required": ["phone_number"]
@@ -6491,10 +6568,14 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                     rec_name = str(caller_ctx.get("displayName") or "").strip()
                     rec_rel = str(caller_ctx.get("relationship") or "").strip()
                     if initial_prompt:
+                        greet_target = f"{rec_name} जी" if (is_recognized and rec_name) else "सर"
                         call_start_prompt = (
-                            f"[SYSTEM DIRECTIVE: LIVE PHONE CALL ACTIVE] Caller on the line: {caller_number or 'unknown'}"
+                            f"[SYSTEM DIRECTIVE: LIVE OUTBOUND/DIRECTED PHONE CALL ACTIVE] Person on the line: {caller_number or 'unknown'}"
                             f"{f' (RECOGNIZED AS: {rec_name})' if is_recognized and rec_name else ''}. "
-                            f"Follow these call instructions immediately in polite Hindi/Hinglish: {initial_prompt}"
+                            "CRITICAL ANTI-CUTOFF RULE: First speak ONLY a short 1-sentence greeting (<12 words) such as "
+                            f"'नमस्ते {greet_target}! मैं अमन जी के यहाँ से राहु बोल रहा हूँ।' so the caller does not cut you off while saying 'Hello'. "
+                            "Once they say 'Hello / जी बोलिए', concisely state the objective in 1-2 polite Hindi sentences (do NOT loop with 'क्या आपकी कोई और सहायता कर सकता हूँ?' at the end — confirm next step and call end_call cleanly!). "
+                            f"Call Objective: {initial_prompt}"
                         )
                     elif is_recognized and rec_name:
                         call_start_prompt = (
@@ -6651,7 +6732,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 else:
                                                     delivery_mode = explicit_mode or ("cellular_sim" if target_phone else "in_app")
                                                 is_rec = bool(c_args.get("is_recurring", False))
-                                                cb_contact_name = str((resolved_caller_ctx or {}).get("displayName") or caller_number or "Caller").strip()
+                                                cb_contact_name = str((caller_ctx or {}).get("displayName") or caller_number or "Caller").strip()
                                                 cb_entry = bridge_manager.add_scheduled_callback(
                                                     delay_minutes=interval,
                                                     topic=reason,
@@ -6659,6 +6740,19 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                     target_phone=target_phone,
                                                     contact_name=cb_contact_name,
                                                 )
+                                                if delivery_mode == "cellular_sim" and target_phone and interval >= 30:
+                                                    asyncio.create_task(asyncio.to_thread(
+                                                        post_cloud_state,
+                                                        "/scheduled-calls",
+                                                        {
+                                                            "phoneNumber": target_phone,
+                                                            "contactName": cb_contact_name,
+                                                            "goal": f"{cb_contact_name} से शेड्यूल्ड फॉलो-अप कॉल: {reason}",
+                                                            "subject": f"Voice follow-up: {reason[:120]}",
+                                                            "scheduledForMs": int(cb_entry["triggerAtMs"]),
+                                                            "dedupeActive": True,
+                                                        },
+                                                    ))
                                                 trigger_at = int(cb_entry["triggerAtMs"])
                                                 item = {
                                                     "intervalMinutes": interval,
@@ -6912,21 +7006,109 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                     "status": "AI_RESUMED",
                                                     "message": "AI voice successfully resumed. You are back in control of the conversation with caller."
                                                 }
-                                            elif c_name == "merge_conference_call":
-                                                p_num = str(c_args.get("phone_number", "9311190888"))
-                                                c_name_val = str(c_args.get("contact_name", "ISP वेंडर (अनमोल जी)"))
-                                                goal = str(c_args.get("goal", "वाई-फाई पासवर्ड और ब्रॉडबैंड क्रेडेंशियल मांगना"))
-                                                print(f"[GeminiLive Conference] Merging call with {c_name_val} ({p_num}). Goal: {goal}")
-                                                await websocket.send_text(json.dumps({
-                                                    "type": "merge_conference_call",
-                                                    "phoneNumber": p_num,
-                                                    "contactName": c_name_val,
-                                                    "goal": goal
-                                                }))
-                                                tool_payload = {
-                                                    "status": "MERGING",
-                                                    "message": f"Dialing {c_name_val} ({p_num}) and merging into 3-way conference. Master Aman remains on the line listening. Tell Master Aman: 'जी अमन जी, मैं अभी अनमोल जी को लाइन पर जोड़ रहा हूँ, कृपया बने रहें।'"
-                                                }
+                                            elif c_name in ("dial_outbound_call", "merge_conference_call"):
+                                                if not is_owner and caller_ctx.get("category") != "OWNER_SELF":
+                                                    tool_payload = {"success": False, "error": "केवल अमन जी ही कॉल डायल या मर्ज कर सकते हैं।"}
+                                                else:
+                                                    is_merge_req = (c_name == "merge_conference_call")
+                                                    req_phone = str(c_args.get("phone_number") or ("9311190888" if is_merge_req else "")).strip()
+                                                    req_name = str(c_args.get("contact_name") or ("विक्रम सरकार (ISP वेंडर)" if is_merge_req else "")).strip()
+                                                    req_goal = str(c_args.get("goal") or ("राउटर एडमिन लॉगिन, पासवर्ड और PPPoE क्रेडेंशियल मांगना" if is_merge_req else "")).strip()
+                                                    force_dial = bool(c_args.get("force", False))
+                                                    has_live_cellular = any(
+                                                        isinstance(st, dict) and str(st.get("callState") or "IDLE").upper() in ("IN_CALL", "ACTIVE", "RINGING", "DIALING")
+                                                        for st in (bridge_manager.device_states or {}).values()
+                                                    )
+                                                    if is_merge_req and (is_in_call or has_live_cellular):
+                                                        print(f"[GeminiLive Conference] Merging call with {req_name} ({req_phone}). Goal: {req_goal}")
+                                                        await websocket.send_text(json.dumps({
+                                                            "type": "merge_conference_call",
+                                                            "phoneNumber": req_phone,
+                                                            "contactName": req_name,
+                                                            "goal": req_goal
+                                                        }))
+                                                        tool_payload = {
+                                                            "status": "MERGING",
+                                                            "message": f"Dialing {req_name} ({req_phone}) and merging into 3-way conference. Tell Master Aman: 'जी अमन जी, मैं अभी {req_name} को लाइन पर जोड़ रहा हूँ, कृपया बने रहें।'"
+                                                        }
+                                                    else:
+                                                        if not req_phone and req_name:
+                                                            c_search = await asyncio.to_thread(_search_cloud_and_pc_contacts, req_name)
+                                                            c_list = (c_search or {}).get("contacts") or []
+                                                            if c_list:
+                                                                req_phone = str(c_list[0].get("phoneNumber") or "").strip()
+                                                                req_name = req_name or str(c_list[0].get("name") or "").strip()
+                                                        if not req_phone and any(k in req_name.lower() for k in ("vikram", "विक्रम", "anmol", "अनमोल", "isp", "wifi", "वाई-फाई")):
+                                                            req_phone = "9311190888"
+                                                            req_name = req_name or "विक्रम सरकार"
+                                                        if not req_phone:
+                                                            tool_payload = {"success": False, "error": f"'{req_name or 'संपर्क'}' का फ़ोन नंबर नहीं मिला। कृपया नंबर बताएं।"}
+                                                        else:
+                                                            p10 = _normalize_last10(req_phone)
+                                                            recent_hit = None
+                                                            if not force_dial and p10:
+                                                                for rc in (bridge_manager.recent_call_logs or [])[:15]:
+                                                                    if _normalize_last10(str(rc.get("caller") or "")) != p10:
+                                                                        continue
+                                                                    ts_s = str(rc.get("timestamp") or "").strip()
+                                                                    try:
+                                                                        age_sec = (datetime.now(timezone.utc) - datetime.fromisoformat(ts_s.replace("Z", "+00:00"))).total_seconds()
+                                                                    except Exception:
+                                                                        age_sec = 999999
+                                                                    if age_sec <= 600 and (int(rc.get("durationSeconds") or 0) >= 15 or len(rc.get("transcript") or []) >= 2):
+                                                                        recent_hit = rc
+                                                                        break
+                                                            if recent_hit and not is_merge_req:
+                                                                tool_payload = {
+                                                                    "success": False,
+                                                                    "cooldownActive": True,
+                                                                    "phoneNumber": req_phone,
+                                                                    "contactName": req_name or req_phone,
+                                                                    "recentSummary": recent_hit.get("summary") or "",
+                                                                    "message": (
+                                                                        f"{req_name or req_phone} से कुछ ही मिनट पहले बात हुई थी ({recent_hit.get('summary') or 'कॉल पूर्ण हुई'})। "
+                                                                        "अमन जी को यह अपडेट बताएं और पूछें कि क्या फिर भी अभी दोबारा कॉल लगाना है (अगर हाँ कहें तो force=true से डायल करें)।"
+                                                                    ),
+                                                                }
+                                                            else:
+                                                                dev_id = bridge_manager.get_primary_device_id()
+                                                                if not dev_id:
+                                                                    tool_payload = {
+                                                                        "success": False,
+                                                                        "error": "फ़ोन ब्रिज ऑफ़लाइन है — अभी रूटेड SIM से कॉल डायल नहीं की जा सकती। अमन जी को साफ़ बता दें।",
+                                                                    }
+                                                                else:
+                                                                    final_goal = req_goal or f"{req_name or req_phone} से अमन जी की ओर से आवश्यक विषय पर संक्षिप्त, विनम्र बात करें।"
+                                                                    bridge_manager.record_outbound_dial(
+                                                                        phone_number=req_phone,
+                                                                        contact_name=req_name or req_phone,
+                                                                        goal=final_goal,
+                                                                        purpose=final_goal[:140],
+                                                                        source="voice_merge_fallback_dial" if is_merge_req else "voice_dial_outbound_call",
+                                                                    )
+                                                                    try:
+                                                                        dial_res = await bridge_manager.send_command(
+                                                                            "DIAL_CALL",
+                                                                            {
+                                                                                "phoneNumber": req_phone,
+                                                                                "contactName": req_name or req_phone,
+                                                                                "goal": final_goal,
+                                                                                "preferredNumber": "7048993866",
+                                                                                "preferredCarrier": "jio",
+                                                                            },
+                                                                            dev_id,
+                                                                            timeout_sec=10.0,
+                                                                        )
+                                                                        tool_payload = {
+                                                                            "success": True,
+                                                                            "status": "DIALING_STANDALONE" if is_merge_req else "DIALING",
+                                                                            "phoneNumber": req_phone,
+                                                                            "contactName": req_name or req_phone,
+                                                                            "result": dial_res,
+                                                                            "message": f"रूटेड SIM से {req_name or req_phone} ({req_phone}) पर आउटबाउंड कॉल डायल शुरू कर दी गई है। अमन जी को एक लाइन में बताएं।",
+                                                                        }
+                                                                    except Exception as d_err:
+                                                                        tool_payload = {"success": False, "error": f"कॉल डायल नहीं हो सकी: {d_err}"}
                                             elif c_name == "web_search":
                                                 q = str(c_args.get("query", ""))
                                                 print(f"[GeminiLive Search] Performing live web search for: '{q}'")
@@ -7576,23 +7758,33 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                             }))
                                         if sc.input_transcription and sc.input_transcription.text:
                                             in_chunk = sc.input_transcription.text
-                                            if session_recorder is not None:
-                                                session_recorder.append_transcript("Caller", in_chunk)
-                                            if in_chunk.strip():
-                                                last_caller_speech_ts = time.time()
-                                                pending_caller_nudge_sent = False
-                                                caller_turn_text_buffer = f"{caller_turn_text_buffer} {in_chunk.strip()}".strip()
-                                                _log_voice_audit(
-                                                    "caller_input_raw",
-                                                    in_chunk.strip(),
-                                                    "received_by_model",
-                                                    f"Raw STT chunk captured while ai_speaking={ai_currently_speaking}, crowd={crowd_filter.crowd_level()}",
-                                                )
-                                            await websocket.send_text(json.dumps({
-                                                "type": "input_transcript",
-                                                "text": in_chunk,
-                                                "isDelta": True
-                                            }))
+                                            is_noise_hallucination = _is_foreign_stt_hallucination(in_chunk)
+                                            if is_noise_hallucination:
+                                                if in_chunk.strip():
+                                                    _log_voice_audit(
+                                                        "caller_input_filtered",
+                                                        in_chunk.strip(),
+                                                        "ignored_stt_hallucination",
+                                                        f"Filtered foreign/line-noise STT artifact (crowd={crowd_filter.crowd_level()})",
+                                                    )
+                                            else:
+                                                if session_recorder is not None:
+                                                    session_recorder.append_transcript("Caller", in_chunk)
+                                                if in_chunk.strip():
+                                                    last_caller_speech_ts = time.time()
+                                                    pending_caller_nudge_sent = False
+                                                    caller_turn_text_buffer = f"{caller_turn_text_buffer} {in_chunk.strip()}".strip()
+                                                    _log_voice_audit(
+                                                        "caller_input_raw",
+                                                        in_chunk.strip(),
+                                                        "received_by_model",
+                                                        f"Raw STT chunk captured while ai_speaking={ai_currently_speaking}, crowd={crowd_filter.crowd_level()}",
+                                                    )
+                                                await websocket.send_text(json.dumps({
+                                                    "type": "input_transcript",
+                                                    "text": in_chunk,
+                                                    "isDelta": True
+                                                }))
 
                                         if sc.turn_complete:
                                             ai_currently_speaking = False
@@ -7841,12 +8033,28 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                         )
                     if transcript_turns:
                         rec_dir_final = Path(os.environ.get("RAHU_CALL_RECORDINGS_DIR", "/tmp/rahu_call_recordings")) / sid_final
+                        caller_last10 = _normalize_last10(caller_number or "")
+                        now_ms_fin = int(time.time() * 1000)
+                        inferred_direction = "inbound" if persona_mode == "in_call_attendant" else "outbound_or_copilot"
+                        if bool(initial_prompt):
+                            inferred_direction = "outbound"
+                        elif caller_last10 and any(
+                            x.get("phoneNormalized") == caller_last10 and abs(now_ms_fin - int(x.get("startedAtMs") or 0)) <= 10 * 60 * 1000
+                            for x in (bridge_manager.outbound_call_ledger or [])[:15]
+                        ):
+                            inferred_direction = "outbound"
+                        else:
+                            for _dst in (bridge_manager.device_states or {}).values():
+                                _ac = _dst.get("activeCall") if isinstance(_dst, dict) else None
+                                if isinstance(_ac, dict) and _ac.get("direction") == "outbound":
+                                    inferred_direction = "outbound"
+                                    break
                         asyncio.create_task(
                             _run_post_call_intelligence(
                                 session_id=sid_final,
                                 caller_number=caller_number or "",
                                 caller_name_hint=detected_post_name or "",
-                                direction="inbound" if persona_mode == "in_call_attendant" else "outbound_or_copilot",
+                                direction=inferred_direction,
                                 source_mode=persona_mode,
                                 duration_seconds=dur_final,
                                 existing_transcripts=transcript_turns,
@@ -7879,7 +8087,13 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                             "metadata": {
                                 "source": "cloud_runner",
                                 "recordingSessionId": str((rec_meta or {}).get("sessionId") or recording_session_id),
-                                "direction": "inbound" if persona_mode == "in_call_attendant" else "outbound_or_copilot",
+                                "direction": "outbound" if (bool(initial_prompt) or (
+                                    _normalize_last10(caller_number or "") and any(
+                                        x.get("phoneNormalized") == _normalize_last10(caller_number or "")
+                                        and abs(int(time.time() * 1000) - int(x.get("startedAtMs") or 0)) <= 10 * 60 * 1000
+                                        for x in (bridge_manager.outbound_call_ledger or [])[:15]
+                                    )
+                                )) else ("inbound" if persona_mode == "in_call_attendant" else "outbound_or_copilot"),
                                 "connected": bool(transcript_turns or int((rec_meta or {}).get("durationSeconds") or 0) > 0),
                             },
                             **({"voiceprintId": voiceprint_matched_id} if voiceprint_matched_id else {}),
