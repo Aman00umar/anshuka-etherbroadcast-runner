@@ -55,6 +55,14 @@ from delhi_transit_live import (
     query_nearby_live_buses_at_location,
     verify_boarded_bus_number,
 )
+from followup_reconciler import (
+    IST_TZ as _RECON_IST_TZ,
+    detect_deferred_followup_candidate,
+    format_e164_in,
+    reconcile_ecosystem_state,
+    resolve_ist_followup_slot_ms,
+    upsert_telephony_crm_store,
+)
 from device_bridge import (
     bridge_manager,
     fire_cloud_state_post,
@@ -1185,6 +1193,8 @@ Analyze this phone call ({direction}, {duration_seconds}s, mode={source_mode}) a
   "callSummaryHi": string (clear 1-3 sentence Hindi description of what was actually discussed, key decisions, amounts, dates, or IVR outcome),
   "callerDescriptionHi": string (concise 1-line Hindi description of who this caller is & their ongoing context for Aman's contact book),
   "pendingFollowup": string (concrete next action / callback item in Hindi, or ""),
+  "deferredTimeHint": string (one of "NEXT_MORNING_1030", "SAME_DAY_AFTERNOON_1400", "SAME_DAY_EVENING_1700", "HOURS_2", or exact "YYYY-MM-DD HH:MM" IST if caller deferred/promised a follow-up time, else "NONE"),
+  "taskResolved": boolean (true ONLY if the call goal was fully completed or no further follow-up is needed),
   "transcript": [{{"speaker": "Caller" | "Owner" | "AI" | "IVR", "text": "..."}}]
 }}
 Existing known context: {json.dumps(known_context, ensure_ascii=False)}
@@ -1280,6 +1290,8 @@ async def _run_post_call_intelligence(
         call_summary = str(res.get("callSummaryHi") or "").strip()
         caller_desc = str(res.get("callerDescriptionHi") or "").strip()
         followup = str(res.get("pendingFollowup") or "").strip()
+        deferred_hint = str(res.get("deferredTimeHint") or "").strip()
+        task_resolved = res.get("taskResolved") if isinstance(res.get("taskResolved"), bool) else None
         final_transcripts = (
             existing_transcripts
             if existing_transcripts
@@ -1340,6 +1352,17 @@ async def _run_post_call_intelligence(
                 fact_value=call_summary,
                 pending_followup=followup,
             )
+            crm_file_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "telephony_crm_store.json")
+            await asyncio.to_thread(
+                upsert_telephony_crm_store,
+                crm_file_path,
+                caller_number,
+                datetime.now(timezone.utc).isoformat(),
+                call_summary,
+                followup,
+                resolved_name,
+            )
+            _CRM_CACHE["mtime"] = 0.0
             try:
                 asyncio.create_task(asyncio.to_thread(
                     execute_pc_bridge_tool,
@@ -1356,6 +1379,44 @@ async def _run_post_call_intelligence(
                 ))
             except Exception:
                 pass
+
+        # 3b. Autonomous Self-Scheduling Safety Net: if caller deferred or pendingFollowup remains unscheduled, schedule in D1 automatically
+        if last10 and len(last10) >= 10 and last10 not in _OWNER_OWN_NUMBERS_10:
+            try:
+                d1_sched_resp = await asyncio.to_thread(get_cloud_state, "/scheduled-calls", {"limit": 100}, 4.0)
+                existing_scheds = (d1_sched_resp or {}).get("items") or []
+                crm_entry = _lookup_local_crm_contact(caller_number) or {}
+                auto_cand = detect_deferred_followup_candidate(
+                    phone_number=caller_number,
+                    contact_name=resolved_name or str(crm_entry.get("displayName") or ""),
+                    transcript=final_transcripts,
+                    summary=call_summary,
+                    pending_followup=followup,
+                    deferred_time_hint=deferred_hint,
+                    task_resolved=task_resolved,
+                    direction=direction,
+                    duration_seconds=duration_seconds,
+                    crm_summary=str(crm_entry.get("summary") or crm_entry.get("notes") or ""),
+                    existing_scheduled_calls=existing_scheds,
+                    owner_numbers_10=_OWNER_OWN_NUMBERS_10,
+                )
+                if auto_cand:
+                    sched_res = await asyncio.to_thread(post_cloud_state, "/scheduled-calls", auto_cand, 6.0)
+                    if (sched_res or {}).get("success"):
+                        when_str = datetime.fromtimestamp(auto_cand["scheduledForMs"] / 1000.0, tz=_RECON_IST_TZ).strftime("%d %b %Y, %I:%M %p IST")
+                        print(f"[PostCallReconciler] ✅ Auto-scheduled D1 follow-up for {auto_cand['phoneNumber']} at {when_str}")
+                        await bridge_manager.broadcast_mobile_event({
+                            "type": "followup_reconciled",
+                            "category": "telephony",
+                            "priority": "NORMAL",
+                            "title": f"⏰ ऑटो फॉलो-अप शेड्यूल: {auto_cand['contactName']}",
+                            "summary": f"{when_str} पर कॉल शेड्यूल की गई ({auto_cand['reasonKind']})।",
+                            "phoneNumber": auto_cand["phoneNumber"],
+                            "scheduledForMs": auto_cand["scheduledForMs"],
+                            "timestamp": int(time.time() * 1000),
+                        })
+            except Exception as rec_err:
+                print(f"[PostCallReconciler] Non-fatal notice for {session_id}: {rec_err}")
 
         # 4. Push real-time intelligence update back to Rahu Mobile App
         tx_preview = "\n".join(
@@ -1746,6 +1807,12 @@ async def post_mobile_appointment_action(request: Request):
         return {"success": True, "appointment": updated, "availability": avail}
 
     raise HTTPException(status_code=400, detail=f"Unsupported action: {action}")
+
+
+@app.post("/api/telephony/reconcile-followups", dependencies=[Depends(require_bridge_auth)])
+async def trigger_telephony_followup_reconciliation():
+    """Audits Cloudflare D1 call ledger + caller memory + CRM for any missed/unscheduled follow-ups and auto-schedules them."""
+    return await _execute_followup_reconciliation_sweep(trigger="manual_api")
 
 
 @app.get("/api/telephony/contacts-pad", dependencies=[Depends(require_bridge_auth)])
@@ -5621,22 +5688,26 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
         live_tools = [
             types.FunctionDeclaration(
                 name="schedule_recall",
-                description="Schedules a deferred AI callback or rooted-SIM phone call to Master Aman Kumar after any requested timer/delay (e.g. 60, 120, or 180 minutes).",
+                description="Schedules a deferred AI callback or rooted-SIM phone call to either Master Aman Kumar OR the external caller/vendor (e.g. when vendor says 'कल मॉर्निंग में मिल पाएगा' or Aman asks to follow up later). Supports explicit IST clock time ('tomorrow 10:30', '2027-01-03 10:30', 'कल सुबह') or interval_minutes.",
                 behavior="NON_BLOCKING",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
                         "interval_minutes": {
                             "type": "INTEGER",
-                            "description": "Delay in minutes before calling Aman (e.g. 60 for 1 hour, 120 for 2 hours, 180 for 3 hours)"
+                            "description": "Delay in minutes before calling back (e.g. 60 for 1 hour, 120 for 2 hours). Optional if scheduled_time_ist is given."
+                        },
+                        "scheduled_time_ist": {
+                            "type": "STRING",
+                            "description": "Exact IST time or deferral phrase (e.g. 'tomorrow 10:30', '2027-01-03 10:30', 'कल सुबह 10:30', 'शाम 5:00')"
                         },
                         "reason": {
                             "type": "STRING",
-                            "description": "What update/summary to tell Aman when the callback triggers"
+                            "description": "Clear goal/context for the scheduled follow-up call"
                         },
                         "delivery_mode": {
                             "type": "STRING",
-                            "description": "'cellular_sim' (dial the caller's phone number via SIM — ALWAYS use this when on a cellular call!) or 'in_app' (ring Rahu Owner app)"
+                            "description": "'cellular_sim' (dial the target_phone via SIM — ALWAYS use this for cellular callers/vendors!) or 'in_app' (ring Rahu Owner app)"
                         },
                         "target_phone": {
                             "type": "STRING",
@@ -5646,8 +5717,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                             "type": "BOOLEAN",
                             "description": "Whether to repeat the call periodically"
                         }
-                    },
-                    "required": ["interval_minutes"]
+                    }
                 }
             ),
             types.FunctionDeclaration(
@@ -6717,7 +6787,8 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
 
                                             tool_payload: Dict[str, Any] = {}
                                             if c_name == "schedule_recall":
-                                                interval = int(c_args.get("interval_minutes", 60))
+                                                interval = int(c_args.get("interval_minutes") or 60)
+                                                sched_time_ist = str(c_args.get("scheduled_time_ist") or "").strip()
                                                 reason = str(c_args.get("reason", "अमन जी का चेक-इन"))
                                                 explicit_mode = str(c_args.get("delivery_mode") or "").strip().lower()
                                                 target_phone = str(c_args.get("target_phone") or "").strip()
@@ -6733,19 +6804,25 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                     delivery_mode = explicit_mode or ("cellular_sim" if target_phone else "in_app")
                                                 is_rec = bool(c_args.get("is_recurring", False))
                                                 cb_contact_name = str((caller_ctx or {}).get("displayName") or caller_number or "Caller").strip()
+                                                explicit_trigger_ms = (
+                                                    resolve_ist_followup_slot_ms(sched_time_ist)
+                                                    if sched_time_ist
+                                                    else None
+                                                )
                                                 cb_entry = bridge_manager.add_scheduled_callback(
                                                     delay_minutes=interval,
                                                     topic=reason,
                                                     mode=delivery_mode,
                                                     target_phone=target_phone,
                                                     contact_name=cb_contact_name,
+                                                    trigger_at_ms=explicit_trigger_ms,
                                                 )
-                                                if delivery_mode == "cellular_sim" and target_phone and interval >= 30:
+                                                if delivery_mode == "cellular_sim" and target_phone:
                                                     asyncio.create_task(asyncio.to_thread(
                                                         post_cloud_state,
                                                         "/scheduled-calls",
                                                         {
-                                                            "phoneNumber": target_phone,
+                                                            "phoneNumber": format_e164_in(target_phone),
                                                             "contactName": cb_contact_name,
                                                             "goal": f"{cb_contact_name} से शेड्यूल्ड फॉलो-अप कॉल: {reason}",
                                                             "subject": f"Voice follow-up: {reason[:120]}",
@@ -6755,7 +6832,7 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                     ))
                                                 trigger_at = int(cb_entry["triggerAtMs"])
                                                 item = {
-                                                    "intervalMinutes": interval,
+                                                    "intervalMinutes": int(cb_entry["delayMinutes"]),
                                                     "reason": reason,
                                                     "isRecurring": is_rec,
                                                     "triggerAt": trigger_at,
@@ -6765,14 +6842,16 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                 }
                                                 ACTIVE_CALL_SCHEDULES[websocket] = item
                                                 await websocket.send_text(json.dumps({"type": "schedule_alarm", **item}))
+                                                when_label = datetime.fromtimestamp(trigger_at / 1000.0, tz=_RECON_IST_TZ).strftime("%d %b %Y, %I:%M %p IST")
                                                 tool_payload = {
                                                     "status": "SCHEDULED",
                                                     "callback_id": cb_entry["id"],
-                                                    "interval_minutes": interval,
+                                                    "interval_minutes": int(cb_entry["delayMinutes"]),
+                                                    "scheduled_ist": when_label,
                                                     "delivery_mode": cb_entry["mode"],
                                                     "target_phone": target_phone,
                                                     "reason": reason,
-                                                    "message": f"Scheduled {cb_entry['mode']} callback in {interval} minute(s): {reason}"
+                                                    "message": f"Scheduled {cb_entry['mode']} callback for {when_label}: {reason}"
                                                 }
                                             elif c_name == "get_active_schedules":
                                                 sched_list = [c for c in bridge_manager.scheduled_callbacks if c.get("status") == "SCHEDULED"]
@@ -7021,16 +7100,42 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
                                                     )
                                                     if is_merge_req and (is_in_call or has_live_cellular):
                                                         print(f"[GeminiLive Conference] Merging call with {req_name} ({req_phone}). Goal: {req_goal}")
+                                                        bridge_merge_ok = False
+                                                        bridge_merge_err = ""
+                                                        dev_id_merge = bridge_manager.get_primary_device_id()
+                                                        if dev_id_merge and has_live_cellular:
+                                                            try:
+                                                                m_res = await bridge_manager.send_command(
+                                                                    "MERGE_CALL",
+                                                                    {
+                                                                        "phoneNumber": req_phone,
+                                                                        "contactName": req_name,
+                                                                        "goal": req_goal,
+                                                                    },
+                                                                    dev_id_merge,
+                                                                    timeout_sec=8.0,
+                                                                )
+                                                                bridge_merge_ok = bool(isinstance(m_res, dict) and m_res.get("attempted", True) is not False and m_res.get("merged", True) is not False)
+                                                            except Exception as merge_err:
+                                                                bridge_merge_err = str(merge_err)
                                                         await websocket.send_text(json.dumps({
                                                             "type": "merge_conference_call",
                                                             "phoneNumber": req_phone,
                                                             "contactName": req_name,
                                                             "goal": req_goal
                                                         }))
-                                                        tool_payload = {
-                                                            "status": "MERGING",
-                                                            "message": f"Dialing {req_name} ({req_phone}) and merging into 3-way conference. Tell Master Aman: 'जी अमन जी, मैं अभी {req_name} को लाइन पर जोड़ रहा हूँ, कृपया बने रहें।'"
-                                                        }
+                                                        if bridge_merge_err and not bridge_merge_ok:
+                                                            tool_payload = {
+                                                                "status": "MERGE_FAILED",
+                                                                "error": bridge_merge_err,
+                                                                "message": f"3-way कॉन्फ्रेंस मर्ज विफल रहा ({bridge_merge_err})। अमन जी को साफ़ बता दें और चाहें तो 'dial_outbound_call' से अलग कॉल करने को पूछें।"
+                                                            }
+                                                        else:
+                                                            tool_payload = {
+                                                                "status": "MERGING",
+                                                                "bridgeDispatched": bridge_merge_ok,
+                                                                "message": f"Dialing {req_name} ({req_phone}) and merging into 3-way conference. Tell Master Aman: 'जी अमन जी, मैं अभी {req_name} को लाइन पर जोड़ रहा हूँ, कृपया बने रहें।' यदि 20 सेकंड में वे न जुड़ें तो साफ़ बताएं कि कॉन्फ्रेंस नहीं जुड़ पाई।"
+                                                            }
                                                     else:
                                                         if not req_phone and req_name:
                                                             c_search = await asyncio.to_thread(_search_cloud_and_pc_contacts, req_name)
@@ -8107,8 +8212,85 @@ async def gemini_live_voice_agent_ws(websocket: WebSocket):
 _IST_TZ = timezone(timedelta(hours=5, minutes=30))
 _CLOUD_TICK_LOCK = asyncio.Lock()
 _LAST_CLOUD_GMAIL_SCAN_TS = 0.0
+_LAST_FOLLOWUP_RECONCILE_TS = 0.0
 _OWNER_OWN_NUMBERS_10 = {"7048993866", "8527920720", "7530955637", "9871476086"}
 _OWNER_SELF_EMAILS = {"tejshah7530955637@gmail.com", "aman@anshuka.in", "contact@anshuka.in"}
+
+
+async def _execute_followup_reconciliation_sweep(trigger: str = "autonomous_tick") -> Dict[str, Any]:
+    """Audits Cloudflare D1 ledger + caller memory + CRM for missed deferrals/follow-ups and schedules them durably."""
+    ledger_task = asyncio.to_thread(get_cloud_state, "/call-ledger", {"days": 3, "limit": 80}, 6.0)
+    sched_task = asyncio.to_thread(get_cloud_state, "/scheduled-calls", {"limit": 100}, 6.0)
+    mem_task = asyncio.to_thread(get_cloud_state, "/caller-memory", None, 6.0)
+    ledger_res, sched_res, mem_res = await asyncio.gather(ledger_task, sched_task, mem_task)
+
+    calls = (ledger_res or {}).get("calls") or []
+    scheduled = (sched_res or {}).get("items") or []
+    mem_entries = (mem_res or {}).get("entries") or _load_learned_memory()
+    crm_contacts = _load_local_crm_contacts()
+
+    plan = reconcile_ecosystem_state(
+        calls=calls,
+        scheduled_calls=scheduled,
+        caller_memory_entries=mem_entries,
+        crm_contacts=crm_contacts,
+        owner_numbers_10=_OWNER_OWN_NUMBERS_10,
+    )
+
+    crm_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "telephony_crm_store.json")
+    crm_updated = 0
+    for cu in plan.get("crmUpdates") or []:
+        ok = await asyncio.to_thread(
+            upsert_telephony_crm_store,
+            crm_path,
+            cu["phoneNumber"],
+            cu["lastCallDateIso"],
+            cu["summary"],
+            "",
+            cu.get("displayName") or "",
+        )
+        if ok:
+            crm_updated += 1
+    if crm_updated > 0:
+        _CRM_CACHE["mtime"] = 0.0
+
+    scheduled_items: List[Dict[str, Any]] = []
+    for cand in plan.get("toSchedule") or []:
+        post_res = await asyncio.to_thread(post_cloud_state, "/scheduled-calls", cand, 6.0)
+        if (post_res or {}).get("success"):
+            when_str = datetime.fromtimestamp(cand["scheduledForMs"] / 1000.0, tz=_RECON_IST_TZ).strftime("%d %b %Y, %I:%M %p IST")
+            scheduled_items.append({
+                "phoneNumber": cand["phoneNumber"],
+                "contactName": cand["contactName"],
+                "scheduledForIst": when_str,
+                "reasonKind": cand["reasonKind"],
+                "subject": cand["subject"],
+            })
+            await asyncio.to_thread(
+                _save_learned_memory_entry,
+                caller_number=cand["phoneNumber"],
+                caller_name=cand["contactName"],
+                pending_followup=f"[{when_str} ऑटो-शेड्यूल] {cand['subject']}",
+            )
+            await bridge_manager.broadcast_mobile_event({
+                "type": "followup_reconciled",
+                "category": "telephony",
+                "priority": "NORMAL",
+                "title": f"🛠️ राहु ऑटो-रिकवरी: {cand['contactName']}",
+                "summary": f"छूटा हुआ फॉलो-अप {when_str} के लिए खुद शेड्यूल किया गया।",
+                "phoneNumber": cand["phoneNumber"],
+                "scheduledForMs": cand["scheduledForMs"],
+                "timestamp": int(time.time() * 1000),
+            })
+
+    return {
+        "success": True,
+        "trigger": trigger,
+        "auditedPhones": plan.get("auditedPhones", 0),
+        "crmUpdated": crm_updated,
+        "scheduledCount": len(scheduled_items),
+        "scheduledItems": scheduled_items,
+    }
 
 
 def _ist_business_slot() -> Dict[str, Any]:
@@ -8317,7 +8499,7 @@ def _draft_cloud_email_reply(
 
 async def run_cloud_autonomous_tick(trigger: str = "loop") -> Dict[str, Any]:
     """24/7 PC-independent autonomous scheduler + Gmail auto-reply + business inquiry runner backed by Cloudflare D1."""
-    global _LAST_CLOUD_GMAIL_SCAN_TS
+    global _LAST_CLOUD_GMAIL_SCAN_TS, _LAST_FOLLOWUP_RECONCILE_TS
     if _CLOUD_TICK_LOCK.locked():
         return {"success": True, "skipped": "already_running", "trigger": trigger}
     async with _CLOUD_TICK_LOCK:
@@ -8328,6 +8510,7 @@ async def run_cloud_autonomous_tick(trigger: str = "loop") -> Dict[str, Any]:
             "emailsScanned": 0,
             "emailsActioned": 0,
             "emailsReplied": 0,
+            "reconciledFollowups": 0,
         }
         now_ms = int(time.time() * 1000)
         slot = _ist_business_slot()
@@ -8335,6 +8518,15 @@ async def run_cloud_autonomous_tick(trigger: str = "loop") -> Dict[str, Any]:
         dev_id = bridge_manager.get_primary_device_id()
         dev_state = bridge_manager.device_states.get(dev_id or "") or {}
         phone_idle = bool(dev_id and str(dev_state.get("callState") or "IDLE").upper() == "IDLE")
+
+        # -1. Self-Healing Follow-Up & CRM Reconciliation Sweep (every 20 minutes + startup pass)
+        if time.time() - _LAST_FOLLOWUP_RECONCILE_TS >= 1200:
+            _LAST_FOLLOWUP_RECONCILE_TS = time.time()
+            try:
+                rec_res = await _execute_followup_reconciliation_sweep(trigger=trigger)
+                summary["reconciledFollowups"] = int(rec_res.get("scheduledCount") or 0)
+            except Exception as rec_loop_err:
+                print(f"[CloudReconcileLoop Notice]: {rec_loop_err}")
 
         # 0. Location-Verified Off-Day Watcher (after 9:30 AM IST still at home => Off-Day Confirmed)
         if avail.get("availabilityCode") == "OFF_DAY_AT_HOME_CONFIRMED" and bridge_manager.last_off_day_notified_date != avail.get("dateIst"):

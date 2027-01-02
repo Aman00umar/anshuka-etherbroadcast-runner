@@ -921,13 +921,15 @@ class CloudDeviceBridgeManager:
         target_phone: str = "",
         device_id: Optional[str] = None,
         contact_name: str = "",
+        trigger_at_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
         now_ms = int(time.time() * 1000)
-        trigger_at_ms = now_ms + max(1, int(delay_minutes)) * 60 * 1000
+        resolved_trigger_ms = int(trigger_at_ms) if trigger_at_ms and int(trigger_at_ms) > now_ms else (now_ms + max(1, int(delay_minutes)) * 60 * 1000)
+        computed_delay = max(1, int(round((resolved_trigger_ms - now_ms) / 60_000.0)))
         item = {
             "id": f"cb_{now_ms}_{secrets.token_hex(3)}",
-            "delayMinutes": max(1, int(delay_minutes)),
-            "triggerAtMs": trigger_at_ms,
+            "delayMinutes": computed_delay,
+            "triggerAtMs": resolved_trigger_ms,
             "topic": topic or "वेबसाइट / सिस्टम अपडेट",
             "mode": "cellular_sim" if mode == "cellular_sim" or bool(target_phone.strip()) else "in_app",
             "targetPhone": target_phone.strip(),
