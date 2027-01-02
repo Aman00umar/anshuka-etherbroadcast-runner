@@ -8139,8 +8139,13 @@ def _extract_external_phones(text: str) -> List[str]:
 
 def _triage_business_email_goal(sender: str, subject: str, body: str, phone: str) -> Optional[Dict[str, str]]:
     """Uses Gemini Flash Lite to verify genuine external business inquiry and craft exact non-hallucinated call goal."""
+    sender_low = (sender or "").lower()
+    if any(tok in sender_low for tok in ("no-reply", "noreply", "donotreply", "do-not-reply", "payments-update", "mailer-daemon", "postmaster")):
+        return None
+    if re.sub(r"\D", "", phone or "")[-10:] in {"0000000000", "1234567890", "9999999999", "9876543210", "9555555555"}:
+        return None
     combined = f"{subject}\n{body}".lower()
-    if any(k in combined for k in ("otp", "one time password", "verification code", "statement", "newsletter", "unsubscribe")):
+    if any(k in combined for k in ("otp", "one time password", "verification code", "statement", "newsletter", "unsubscribe", "पेमेंट अस्वीकार", "payment declined")):
         if not any(w in combined for w in ("call", "quote", "order", "requirement", "inquiry", "enquiry", "demo", "discuss")):
             return None
     api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()

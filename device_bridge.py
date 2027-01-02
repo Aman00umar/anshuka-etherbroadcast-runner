@@ -1150,6 +1150,12 @@ class CloudDeviceBridgeManager:
         m_type = msg.get("type")
         if m_type in ("HELLO", "HEARTBEAT"):
             self._update_device_presence_fields(state, msg)
+            active = state.get("activeCall")
+            if isinstance(active, dict) and (now_ms - int(active.get("startedAt") or now_ms)) > 3 * 3600 * 1000:
+                # Auto-expire orphaned activeCall sessions older than 3 hours so next call cannot inherit bogus 10h+ duration
+                state["activeCall"] = None
+                if str(state.get("callState") or "") in ("RINGING", "DIALING", "IN_CALL"):
+                    state["callState"] = "IDLE"
         elif m_type == "INCOMING_CALL":
             state["callState"] = "RINGING"
             state["activeCall"] = {
@@ -1243,7 +1249,10 @@ class CloudDeviceBridgeManager:
                     msg_caller if (msg_caller and msg_caller.lower() != "unknown")
                     else str(act.get("caller") or "Unknown")
                 )
-                fallback_dur = max(0, round((now_ms - int(act.get("startedAt", now_ms))) / 1000)) if act else 0
+                raw_age_sec = max(0, round((now_ms - int(act.get("startedAt", now_ms))) / 1000)) if act else 0
+                # Ignore stale activeCall sessions older than 2 hours unless explicit durationSeconds came from phone CallLog
+                is_stale_active = raw_age_sec > 7200
+                fallback_dur = 0 if is_stale_active else raw_age_sec
                 duration_sec = int(msg["durationSeconds"]) if isinstance(msg.get("durationSeconds"), (int, float)) else fallback_dur
                 connected_flag = bool(msg["connected"]) if isinstance(msg.get("connected"), bool) else (duration_sec > 0)
                 caller_10 = self._last10(caller_val)
@@ -1254,7 +1263,7 @@ class CloudDeviceBridgeManager:
                     )
                 )
                 direction_val = str(msg.get("direction") or act.get("direction") or ("outbound" if in_recent_outbound else "inbound"))
-                reason_val = str(msg.get("reason") or ("completed" if connected_flag else "unanswered")).strip()
+                reason_val = str(msg.get("reason") or ("stale_session_expired" if is_stale_active and duration_sec == 0 else ("completed" if connected_flag else "unanswered"))).strip()
                 record = {
                     "id": f"call_{now_ms}",
                     "deviceId": device_id,
